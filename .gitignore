@@ -1,0 +1,17 @@
+# Local runtime config (may contain saved credentials)
+settings.json
+profiles.json
+download_queue.json
+automation_map.json
+
+# Logs and UI dumps
+*.log
+vmt_ui_dump.txt
+
+# Compiled binaries (rebuild with .\build.ps1)
+*.exe
+*.pdb
+
+# Temporary files
+*.part
+*.tmp
