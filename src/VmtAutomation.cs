@@ -25,10 +25,52 @@ namespace VbCctvDownloader
         public static UiStepResult Fail(string msg) { return new UiStepResult { Success = false, Message = msg }; }
     }
 
+    public class LoadedVmtCamera
+    {
+        public int Index { get; set; }
+        public string Coach { get; set; }
+        public string Camera { get; set; }
+
+        public string DisplayLabel
+        {
+            get
+            {
+                return string.IsNullOrWhiteSpace(Coach)
+                    ? Camera
+                    : string.Format("{0} ({1})", Camera, Coach);
+            }
+        }
+    }
+
     public static class VmtAutomation
     {
+        private static readonly Dictionary<int, bool> _version0CCache = new Dictionary<int, bool>();
+
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        private const int SW_RESTORE = 9;
 
         [DllImport("user32.dll")]
         private static extern bool SetCursorPos(int x, int y);
@@ -76,8 +118,29 @@ namespace VbCctvDownloader
 
         public static Process FindVmtProcess()
         {
-            return Process.GetProcesses()
-                .FirstOrDefault(p => string.Equals(p.ProcessName, "Vmt", StringComparison.OrdinalIgnoreCase));
+            var procs = Process.GetProcesses()
+                .Where(p => string.Equals(p.ProcessName, "Vmt", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (procs.Count == 0) return null;
+            return procs.FirstOrDefault(p =>
+            {
+                try { return p.MainWindowHandle != IntPtr.Zero; }
+                catch { return false; }
+            }) ?? procs[0];
+        }
+
+        public static bool IsVmtAlreadyLoggedIn(Process proc)
+        {
+            if (proc == null) return false;
+            try
+            {
+                if (proc.HasExited) return false;
+                var mainWin = FindMainWindow(proc.Id);
+                if (mainWin == null) return false;
+                var loginWin = FindWindowByTitle(proc.Id, "User login");
+                return loginWin == null;
+            }
+            catch { return false; }
         }
 
         public static Process EnsureVmtRunning(AppSettings settings, Action<string> log)
@@ -266,21 +329,46 @@ namespace VbCctvDownloader
 
                 if (loginWin != null)
                 {
+                    if (string.IsNullOrEmpty(settings.Password))
+                    {
+                        return UiStepResult.Manual("VMT_M password is empty. Enter the VMT_M password in the app (and tick 'Save'), or log in manually in VMT_M.");
+                    }
+
                     log("Found 'USER LOGIN' window. Entering credentials...");
                     FocusWindow(loginWin);
                     Thread.Sleep(250);
 
                     var edits = FindDescendantsByType(loginWin, ControlType.Edit).Where(IsEnabledSafe).ToList();
-                    var userEl = FindElement(loginWin, map.UsernameBox, false) ?? edits.FirstOrDefault(e => !IsPasswordSafe(e));
-                    var passEl = FindElement(loginWin, map.PasswordBox, true) ?? edits.FirstOrDefault(IsPasswordSafe);
-                    var loginBtn = FindElementByExactName(loginWin, ControlType.Button, "Login")
+                    var userEl = FindElementByAutomationId(loginWin, "tbName")
+                                 ?? FindElement(loginWin, map.UsernameBox, false)
+                                 ?? edits.FirstOrDefault(e => !IsPasswordSafe(e));
+                    var passEl = FindElementByAutomationId(loginWin, "pbPassword")
+                                 ?? FindElement(loginWin, map.PasswordBox, true)
+                                 ?? edits.FirstOrDefault(IsPasswordSafe);
+                    var loginBtn = FindElementByAutomationId(loginWin, "btnLogin")
+                                   ?? FindElementByExactName(loginWin, ControlType.Button, "Login")
                                    ?? FindElement(loginWin, map.LoginButton, false);
 
                     if (userEl != null && passEl != null)
                     {
+                        MouseClickCenter(userEl, loginWin);
+                        Thread.Sleep(60);
                         SetElementText(userEl, settings.Username ?? "admin");
                         Thread.Sleep(Math.Max(150, settings.ActionDelayMs));
-                        SetElementText(passEl, settings.Password ?? "");
+
+                        MouseClickCenter(passEl, loginWin);
+                        Thread.Sleep(80);
+                        if (IsPasswordSafe(passEl))
+                        {
+                            try { passEl.SetFocus(); } catch { }
+                            System.Windows.Forms.SendKeys.SendWait("^a");
+                            Thread.Sleep(50);
+                            System.Windows.Forms.SendKeys.SendWait(EscapeSendKeys(settings.Password));
+                        }
+                        else
+                        {
+                            SetElementText(passEl, settings.Password);
+                        }
                         Thread.Sleep(Math.Max(150, settings.ActionDelayMs));
 
                         if (loginBtn != null && ClickOrInvoke(loginBtn))
@@ -921,7 +1009,8 @@ namespace VbCctvDownloader
             DateTime? customEnd,
             AppSettings settings,
             Action<string> log,
-            CancellationToken ct)
+            CancellationToken ct,
+            Func<List<LoadedVmtCamera>, List<int>> promptExportSelection = null)
         {
             if (proc == null) return UiStepResult.Fail("VMT_M process is not running.");
             if (!IsRunAsAdministrator())
@@ -940,6 +1029,18 @@ namespace VbCctvDownloader
             FocusWindow(mainWin);
             Thread.Sleep(250);
 
+            // If VMT_M already has leftover export dialogs from a prior session, clean up first
+            CloseLeftoverExportDialogs(proc.Id, mainWin, log, ct);
+
+            // Step 1: Verify VMT_M About version matches the user-selected version (0C or 0E)
+            bool isVersion0C;
+            string verErr;
+            if (!VerifyAndResolveVmtVersion(proc, mainWin, settings, log, ct, out isVersion0C, out verErr))
+                return UiStepResult.Fail(verErr);
+
+            if (isVersion0C)
+                StopPlayback(mainWin, log);
+
             // Screen 6: Click "Player" dropdown -> "Video Downloaded"
             var playerMenu = FindBestClickableByText(mainWin, "Player", true)
                              ?? FindElementByNameContains(mainWin, null, "Player", false);
@@ -952,36 +1053,37 @@ namespace VbCctvDownloader
 
             ClickElementReliable(videoDlItem, mainWin);
             log("Opened 'Player -> Video Downloaded'.");
-            Thread.Sleep(600);
+
+            // Wait up to 3.5s for txtVideoPath / btnSelectVideo to appear after clicking Video Downloaded
+            AutomationElement txtVideo = null;
+            AutomationElement btnSel = null;
+            var waitPathUi = DateTime.UtcNow.AddMilliseconds(3500);
+            while (DateTime.UtcNow < waitPathUi && !ct.IsCancellationRequested)
+            {
+                txtVideo = FindElementByAutomationId(mainWin, "txtVideoPath");
+                btnSel = FindElementByAutomationId(mainWin, "btnSelectVideo");
+                if ((txtVideo != null && IsEnabledSafe(txtVideo)) || (btnSel != null && IsEnabledSafe(btnSel)))
+                    break;
+                Thread.Sleep(250);
+            }
+            if (txtVideo == null)
+                txtVideo = FindDescendantsByType(mainWin, ControlType.Edit).FirstOrDefault(IsEnabledSafe);
+            if (btnSel == null)
+                btnSel = FindDescendantsByType(mainWin, ControlType.Button)
+                    .FirstOrDefault(b => IsEnabledSafe(b) && string.Equals(SafeName(b).Trim(), "Select", StringComparison.OrdinalIgnoreCase));
 
             // Use exact AutomationId discovered in vmt_ui_dump.txt ("txtVideoPath" / "btnSelectVideo")
             bool setOk = false;
-            var txtVideo = FindElementByAutomationId(mainWin, "txtVideoPath");
             if (txtVideo != null && IsEnabledSafe(txtVideo) && SetElementText(txtVideo, rawFolderPath))
             {
                 setOk = true;
-                log("Set 'txtVideoPath' directly: " + rawFolderPath);
+                log("Set Video path directly: " + rawFolderPath);
             }
-            else
+            else if (btnSel != null)
             {
-                var edits = FindDescendantsByType(mainWin, ControlType.Edit).Where(IsEnabledSafe).ToList();
-                if (edits.Count > 0 && SetElementText(edits[0], rawFolderPath))
-                {
-                    setOk = true;
-                    log("Set Video path directly: " + rawFolderPath);
-                }
-                else
-                {
-                    var btnSel = FindElementByAutomationId(mainWin, "btnSelectVideo")
-                                 ?? FindDescendantsByType(mainWin, ControlType.Button)
-                                     .FirstOrDefault(b => IsEnabledSafe(b) && string.Equals(SafeName(b).Trim(), "Select", StringComparison.OrdinalIgnoreCase));
-                    if (btnSel != null)
-                    {
-                        ClickElementReliable(btnSel, mainWin);
-                        Thread.Sleep(600);
-                        setOk = SelectFolderInDialog(rawFolderPath, log, ct);
-                    }
-                }
+                ClickElementReliable(btnSel, mainWin);
+                Thread.Sleep(600);
+                setOk = SelectFolderInDialog(rawFolderPath, log, ct);
             }
 
             if (!setOk)
@@ -989,10 +1091,18 @@ namespace VbCctvDownloader
 
             Thread.Sleep(300);
 
-            // Click "Open" (exact AutomationId: btnAccept)
-            var openBtn = FindElementByAutomationId(mainWin, "btnAccept")
+            // Wait up to 3.5s for "Open" (btnAccept) and click it
+            AutomationElement openBtn = null;
+            var waitOpenBtn = DateTime.UtcNow.AddMilliseconds(3500);
+            while (DateTime.UtcNow < waitOpenBtn && !ct.IsCancellationRequested)
+            {
+                openBtn = FindElementByAutomationId(mainWin, "btnAccept")
                           ?? FindElementByExactName(mainWin, ControlType.Button, "Open")
                           ?? FindElementByNameContains(mainWin, ControlType.Button, "Open", false);
+                if (openBtn != null && IsEnabledSafe(openBtn))
+                    break;
+                Thread.Sleep(200);
+            }
             if (openBtn == null)
                 return UiStepResult.Manual("Could not find 'Open' button in 'Open downloaded files'.");
 
@@ -1006,8 +1116,7 @@ namespace VbCctvDownloader
             while (DateTime.UtcNow < waitLoad && !ct.IsCancellationRequested)
             {
                 Thread.Sleep(600);
-                exportBtn = FindElementByExactName(mainWin, ControlType.Button, "EXPORT")
-                            ?? FindElementByNameContains(mainWin, ControlType.Button, "EXPORT", false);
+                exportBtn = FindExportButton(mainWin);
 
                 cameraLeaves = GetCameraLeafNodes(mainWin);
                 if (exportBtn != null && cameraLeaves.Count > 0)
@@ -1020,136 +1129,192 @@ namespace VbCctvDownloader
             if (cameraLeaves.Count == 0)
                 return UiStepResult.Manual("No camera entries loaded from '" + rawFolderPath + "'.");
 
-            // Filter by selected Camera dropdown if specified
-            if (!CameraCatalog.IsAll(cameraFilter))
+            var loadedCameras = new List<LoadedVmtCamera>();
+            for (int idx = 0; idx < cameraLeaves.Count; idx++)
             {
-                var filtered = cameraLeaves
-                    .Where(c => CameraCatalog.MatchesAnyCamera(SafeName(c), cameraFilter))
-                    .ToList();
-                if (filtered.Count == 0)
+                loadedCameras.Add(new LoadedVmtCamera
                 {
-                    string available = string.Join(", ", cameraLeaves.Select(SafeName));
-                    return UiStepResult.Manual(string.Format("Camera '{0}' not found in folder. Available: {1}", cameraFilter, available));
-                }
-                cameraLeaves = filtered;
-                log(string.Format("Filtered to {0} matching camera(s) for '{1}'.", cameraLeaves.Count, cameraFilter));
+                    Index = idx,
+                    Coach = GetTreeParentCoachLabel(cameraLeaves[idx]),
+                    Camera = GetTreeItemLabel(cameraLeaves[idx])
+                });
             }
 
-            log("Found " + cameraLeaves.Count + " camera(s) ready to export.");
+            log("Loaded " + loadedCameras.Count + " camera(s) in VMT_M: " + string.Join(", ", loadedCameras.Select(c => c.DisplayLabel)));
+
+            List<LoadedVmtCamera> targetsToExport;
+            if (promptExportSelection != null)
+            {
+                var chosenIndices = promptExportSelection(loadedCameras);
+                if (chosenIndices == null)
+                    return UiStepResult.Fail("Export cancelled by user.");
+                if (chosenIndices.Count == 0)
+                    return UiStepResult.Fail("No cameras selected to export.");
+
+                var chosenSet = new HashSet<int>(chosenIndices);
+                targetsToExport = loadedCameras.Where(c => chosenSet.Contains(c.Index)).ToList();
+                log("User/auto selection for export: " + string.Join(", ", targetsToExport.Select(c => c.DisplayLabel)));
+                FocusWindow(mainWin);
+                Thread.Sleep(250);
+            }
+            else if (!CameraCatalog.IsAll(cameraFilter))
+            {
+                targetsToExport = loadedCameras
+                    .Where(c => CameraCatalog.MatchesAnyCamera(c.Camera, cameraFilter))
+                    .ToList();
+                if (targetsToExport.Count == 0)
+                {
+                    string available = string.Join(", ", loadedCameras.Select(c => c.Camera));
+                    return UiStepResult.Manual(string.Format("Camera '{0}' not found in folder. Available: {1}", cameraFilter, available));
+                }
+                log(string.Format("Filtered to {0} matching camera(s) for '{1}'.", targetsToExport.Count, cameraFilter));
+            }
+            else
+            {
+                targetsToExport = loadedCameras;
+                log("Exporting all " + targetsToExport.Count + " camera(s) from row selection: " + string.Join(", ", targetsToExport.Select(c => c.DisplayLabel)));
+            }
 
             int exportedCount = 0;
-            for (int i = 0; i < cameraLeaves.Count; i++)
+            for (int i = 0; i < targetsToExport.Count; i++)
             {
                 if (ct.IsCancellationRequested) break;
-                var camNode = cameraLeaves[i];
-                string camName = SanitizeFileName(SafeName(camNode));
+                var targetInfo = targetsToExport[i];
+                string rawLabel = targetInfo.Camera;
+                string camName = SanitizeFileName(rawLabel);
                 if (string.IsNullOrWhiteSpace(camName)) camName = "cam" + (i + 1);
 
-                log(string.Format("  [{0}/{1}] Selecting camera '{2}'...", i + 1, cameraLeaves.Count, camName));
-                SelectOrClick(camNode);
-                Thread.Sleep(500);
+                var camNode = i == 0 && targetInfo.Index < cameraLeaves.Count
+                    ? cameraLeaves[targetInfo.Index]
+                    : FindMatchingCameraLeaf(mainWin, targetInfo) ?? (targetInfo.Index < cameraLeaves.Count ? cameraLeaves[targetInfo.Index] : null);
 
-                // Click EXPORT
-                exportBtn = FindElementByExactName(mainWin, ControlType.Button, "EXPORT")
-                            ?? FindElementByNameContains(mainWin, ControlType.Button, "EXPORT", false);
-                if (exportBtn == null)
-                    return UiStepResult.Manual("Could not find 'EXPORT' button for camera '" + camName + "'.");
+                if (camNode == null)
+                    return UiStepResult.Manual("Could not re-locate camera '" + targetInfo.DisplayLabel + "' in VMT_M tree.");
 
-                ClickOrInvoke(exportBtn);
+                log(string.Format("  [{0}/{1}] Selecting camera '{2}'{3}...",
+                    i + 1, targetsToExport.Count, targetInfo.DisplayLabel, isVersion0C ? " -> Play -> EXPORT" : " -> Double-click -> Verify center -> EXPORT"));
 
-                // Screen 8: "Export Video" dialog
-                var expWin = WaitForWindow(proc.Id, "Export Video", 10, ct);
+                string openErr;
+                var expWin = OpenExportDialogForCamera(proc.Id, mainWin, camNode, targetInfo, isVersion0C, log, ct, out openErr);
                 if (expWin == null)
-                    return UiStepResult.Manual("'Export Video' window did not open for '" + camName + "'.");
+                    return UiStepResult.Manual(openErr + " (camera '" + camName + "').");
 
                 FocusWindow(expWin);
                 Thread.Sleep(300);
 
-                // Optionally override Start/End Date & Time
-                if (customStart.HasValue && customEnd.HasValue)
+                string expectedSubfolder = "";
+                if (isVersion0C)
                 {
-                    var expEdits = FindDescendantsByType(expWin, ControlType.Edit).Where(IsEnabledSafe).ToList();
-                    if (expEdits.Count >= 4)
+                    // Wait for EXPORT VIDEOS initial "Loading..." to clear and Accept button to enable
+                    WaitForExportVideosReady(expWin, log, ct);
+
+                    // Select the active camera in Camera dropdown (cbCamera) first, then wait if reloading
+                    if (!SelectCameraInExportVideosDialog(proc.Id, expWin, targetInfo, log))
+                        return UiStepResult.Manual("Could not select camera '" + targetInfo.DisplayLabel + "' in 'EXPORT VIDEOS' Camera dropdown (cbCamera).");
+
+                    WaitForExportVideosReady(expWin, log, ct);
+
+                    // Set export Path (txtPath)
+                    var pathEdit = FindElementByAutomationId(expWin, "txtPath")
+                                   ?? FindElementByAutomationId(expWin, "txtPathExport");
+                    if (pathEdit != null && IsEnabledSafe(pathEdit))
                     {
-                        SetElementText(expEdits[0], customStart.Value.ToString("dd-MM-yyyy"));
-                        SetElementText(expEdits[1], customStart.Value.ToString("HH:mm:ss"));
-                        SetElementText(expEdits[2], customEnd.Value.ToString("dd-MM-yyyy"));
-                        SetElementText(expEdits[3], customEnd.Value.ToString("HH:mm:ss"));
-                        log(string.Format("    Set export range: {0:dd-MM-yyyy HH:mm:ss} -> {1:dd-MM-yyyy HH:mm:ss}",
-                            customStart.Value, customEnd.Value));
+                        SetElementTextAndCommit(pathEdit, mp4ExportFolder);
+                        Thread.Sleep(200);
+                        log("    Set export Path (txtPath): " + mp4ExportFolder);
                     }
-                }
-
-                // Click Accept
-                var accBtn = FindElementByExactName(expWin, ControlType.Button, "Accept")
-                             ?? FindElementByNameContains(expWin, ControlType.Button, "Accept", false);
-                if (accBtn == null)
-                    return UiStepResult.Manual("Could not find 'Accept' button inside 'Export Video'.");
-
-                ClickOrInvoke(accBtn);
-
-                // Screen 9: "Save As" dialog
-                string stamp = (customStart ?? DateTime.Now).ToString("dd-MM-yyyy_HH-mm");
-                string outMp4 = Path.Combine(mp4ExportFolder, string.Format("{0}_{1}.mp4", camName, stamp));
-                if (File.Exists(outMp4))
-                    outMp4 = Path.Combine(mp4ExportFolder, string.Format("{0}_{1}_{2}.mp4", camName, stamp, i + 1));
-
-                bool saved = FillSaveAsDialog(outMp4, log, ct);
-                if (!saved)
-                    return UiStepResult.Manual("Could not fill 'Save As' dialog for: " + outMp4);
-
-                // Screen 10: Wait for "FILES EXPORT" progress & verify completion
-                var waitExpStart = WaitForWindow(proc.Id, "Files export", 12, ct);
-                if (waitExpStart != null)
-                {
-                    log("    Exporting started ('FILES EXPORT' dialog active)...");
-                    string lastProg = "";
-                    while (!ct.IsCancellationRequested)
+                    else
                     {
-                        var live = FindWindowByTitle(proc.Id, "Files export");
-                        if (live == null) break;
-
-                        string txt = CollectAllText(live);
-                        var mProg = Regex.Match(txt, @"Downloading file\s+\d+\s+of\s+\d+", RegexOptions.IgnoreCase);
-                        if (mProg.Success && mProg.Value != lastProg)
+                        var selBtn = FindElementByAutomationId(expWin, "btnSelectExport")
+                                     ?? FindElementByExactName(expWin, ControlType.Button, "Select");
+                        if (selBtn != null && IsEnabledSafe(selBtn))
                         {
-                            lastProg = mProg.Value;
-                            var mRem = Regex.Match(txt, @"Remaining time:\s*[\d:]+", RegexOptions.IgnoreCase);
-                            log("    " + lastProg + (mRem.Success ? " | " + mRem.Value : ""));
-                        }
-
-                        var closeBtn = FindElementByExactName(live, ControlType.Button, "Close")
-                                       ?? FindElementByExactName(live, ControlType.Button, "OK");
-                        if (closeBtn != null && IsEnabledSafe(closeBtn))
-                        {
-                            ClickOrInvoke(closeBtn);
+                            ClickElementReliable(selBtn, expWin);
                             Thread.Sleep(500);
-                            break;
+                            if (!SelectFolderInDialog(mp4ExportFolder, log, ct))
+                                return UiStepResult.Manual("Could not set export Path in 'EXPORT VIDEOS' to: " + mp4ExportFolder);
                         }
-                        Thread.Sleep(900);
+                        else
+                        {
+                            return UiStepResult.Manual("Could not find 'Path' textbox or 'Select' button in 'EXPORT VIDEOS'.");
+                        }
                     }
+
+                    var folderEdit = FindElementByAutomationId(expWin, "txtFolderName");
+                    if (folderEdit != null)
+                        expectedSubfolder = SafeValueOrName(folderEdit).Trim();
+
+                    // Enable "Date & Time" (cbDateTime) and set End time = Start time + 59m 59s (or custom range)
+                    ApplyVersion0CExportDateTime(expWin, customStart, customEnd, log);
                 }
                 else
                 {
-                    Thread.Sleep(1500);
+                    // Version 0E ("Export Video" dialog): add 59m 59s to Start Date/Time (or apply custom range)
+                    ApplyVersion0EExportDateTime(expWin, customStart, customEnd, log);
                 }
 
-                // Wait for Export Video window to close
-                WaitForWindowToClose(proc.Id, "Export Video", 15, ct);
+                // Wait until Accept (btnAccept) is enabled before clicking
+                AutomationElement accBtn = null;
+                var waitAccept = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < waitAccept && !ct.IsCancellationRequested)
+                {
+                    accBtn = FindElementByAutomationId(expWin, "btnAccept")
+                             ?? FindElementByExactName(expWin, ControlType.Button, "Accept")
+                             ?? FindElementByNameContains(expWin, ControlType.Button, "Accept", false);
+                    if (accBtn != null && IsEnabledSafe(accBtn) && (!isVersion0C || !IsWindowLoading(expWin)))
+                        break;
+                    Thread.Sleep(250);
+                }
+                if (accBtn == null)
+                    return UiStepResult.Manual("Could not find 'Accept' button inside 'Export Video'.");
+                if (!IsEnabledSafe(accBtn))
+                    return UiStepResult.Manual("'Accept' button stayed disabled in 'EXPORT VIDEOS' (loading did not finish).");
+
+                DateTime exportStartedAt = DateTime.Now;
+                ClickElementReliable(accBtn, expWin);
+                log("    Clicked Accept. Waiting for export progress popup...");
+
+                string expectedOutMp4 = "";
+                if (isVersion0C)
+                {
+                    WaitAndCloseExportProgressPopup(proc.Id, mainWin, expWin, log, ct);
+                    EnsureExportVideosDialogClosed(proc.Id, mainWin, log, ct);
+                    if (!ct.IsCancellationRequested)
+                        StopPlayback(mainWin, log);
+                }
+                else
+                {
+                    // Version 0E: "Save As" (keep pre-filled filename, save into mp4ExportFolder) -> "FILES EXPORT" ("Exportiing Video Completed." + Close)
+                    string stamp = (customStart ?? DateTime.Now).ToString("dd-MM-yyyy_HH-mm");
+                    string fallbackName = string.Format("{0}_{1}_{2}.mp4", camName, stamp, i + 1);
+                    if (!FillSaveAsDialogKeepName(proc.Id, expWin, mainWin, mp4ExportFolder, fallbackName, out expectedOutMp4, log, ct))
+                        return UiStepResult.Manual("Could not fill 'Save As' dialog for folder: " + mp4ExportFolder);
+
+                    WaitAndCloseLegacyFilesExportPopup(proc.Id, mainWin, expWin, log, ct);
+                    CloseLeftoverExportDialogs(proc.Id, mainWin, log, ct);
+                    FocusWindow(mainWin);
+                    Thread.Sleep(400);
+                }
 
                 // Verify exported MP4 exists and has size > 0
-                if (File.Exists(outMp4) && new FileInfo(outMp4).Length > 0)
+                if (!string.IsNullOrEmpty(expectedOutMp4) && File.Exists(expectedOutMp4) && new FileInfo(expectedOutMp4).Length > 0)
                 {
-                    double mb = new FileInfo(outMp4).Length / (1024.0 * 1024.0);
-                    log(string.Format("    Verified MP4: {0} ({1:0.0} MB)", outMp4, mb));
+                    double mb = new FileInfo(expectedOutMp4).Length / (1024.0 * 1024.0);
+                    log(string.Format("    Verified MP4: {0} ({1:0.0} MB)", expectedOutMp4, mb));
                     exportedCount++;
                 }
                 else
                 {
-                    // Check if any new .mp4 was created in mp4ExportFolder
-                    var anyNew = Directory.GetFiles(mp4ExportFolder, "*.mp4")
+                    string searchRoot = mp4ExportFolder;
+                    if (!string.IsNullOrEmpty(expectedSubfolder))
+                    {
+                        string subDir = Path.Combine(mp4ExportFolder, expectedSubfolder);
+                        if (Directory.Exists(subDir)) searchRoot = subDir;
+                    }
+
+                    var anyNew = Directory.GetFiles(searchRoot, "*.mp4", SearchOption.AllDirectories)
                         .Select(f => new FileInfo(f))
-                        .Where(fi => fi.LastWriteTime >= DateTime.Now.AddMinutes(-5) && fi.Length > 0)
+                        .Where(fi => fi.LastWriteTime >= exportStartedAt.AddSeconds(-5) && fi.Length > 0)
                         .OrderByDescending(fi => fi.LastWriteTime)
                         .FirstOrDefault();
                     if (anyNew != null)
@@ -1159,13 +1324,869 @@ namespace VbCctvDownloader
                     }
                     else
                     {
-                        log("    [WARN] Export finished, but MP4 file was not found yet in: " + mp4ExportFolder);
+                        log("    [WARN] Export finished, but MP4 file was not found yet in: " + searchRoot);
                     }
                 }
             }
 
             return UiStepResult.Ok(string.Format("Export complete: {0}/{1} camera(s) verified as MP4 in {2}",
-                exportedCount, cameraLeaves.Count, mp4ExportFolder));
+                exportedCount, targetsToExport.Count, mp4ExportFolder));
+        }
+
+        private static bool MatchesLoadedCameraText(string text, LoadedVmtCamera target, bool requireCoach)
+        {
+            if (string.IsNullOrWhiteSpace(text) || target == null || string.IsNullOrWhiteSpace(target.Camera))
+                return false;
+
+            bool camOk = Regex.IsMatch(text, @"(?:^|[-_\s/])" + Regex.Escape(target.Camera) + @"(?:$|[-_\s/])", RegexOptions.IgnoreCase) ||
+                         CameraCatalog.MatchesCameraName(text, target.Camera);
+            if (!camOk) return false;
+
+            if (requireCoach && !string.IsNullOrWhiteSpace(target.Coach))
+                return text.IndexOf(target.Coach, StringComparison.OrdinalIgnoreCase) >= 0;
+
+            return true;
+        }
+
+        private static string GetComboBoxSelectedText(AutomationElement combo)
+        {
+            try
+            {
+                object selObj;
+                if (combo.TryGetCurrentPattern(SelectionPattern.Pattern, out selObj))
+                {
+                    var sel = ((SelectionPattern)selObj).Current.GetSelection();
+                    if (sel != null && sel.Length > 0)
+                    {
+                        string s = SafeName(sel[0]).Trim();
+                        if (!string.IsNullOrEmpty(s)) return s;
+                        var childTxt = FindDescendantsByType(sel[0], ControlType.Text).Select(SafeName).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x));
+                        if (!string.IsNullOrEmpty(childTxt)) return childTxt.Trim();
+                    }
+                }
+                var txt = FindDescendantsByType(combo, ControlType.Text).Select(SafeName).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x));
+                if (!string.IsNullOrEmpty(txt)) return txt.Trim();
+            }
+            catch { }
+            return SafeName(combo).Trim();
+        }
+
+        private static bool SelectCameraInExportVideosDialog(int procId, AutomationElement expWin, LoadedVmtCamera target, Action<string> log)
+        {
+            var cbCamera = FindElementByAutomationId(expWin, "cbCamera");
+            if (cbCamera == null)
+            {
+                cbCamera = FindDescendantsByType(expWin, ControlType.ComboBox)
+                    .Where(IsEnabledSafe)
+                    .FirstOrDefault(c =>
+                    {
+                        string id = SafeId(c);
+                        if (string.Equals(id, "cbExportAs", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(id, "cbAudio", StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        return GetComboBoxSelectedText(c).Contains("-");
+                    });
+            }
+
+            if (cbCamera == null)
+            {
+                log("    [WARN] 'cbCamera' dropdown not found in 'EXPORT VIDEOS' — proceeding with current camera.");
+                return true;
+            }
+
+            string currentText = GetComboBoxSelectedText(cbCamera);
+            if (MatchesLoadedCameraText(currentText, target, !string.IsNullOrWhiteSpace(target.Coach)))
+            {
+                log("    Camera in EXPORT VIDEOS already selected: " + currentText);
+                return true;
+            }
+
+            object ecObj = null;
+            try
+            {
+                if (cbCamera.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out ecObj))
+                {
+                    ((ExpandCollapsePattern)ecObj).Expand();
+                    Thread.Sleep(350);
+                }
+                else
+                {
+                    MouseClickCenter(cbCamera, expWin);
+                    Thread.Sleep(350);
+                }
+
+                var candidates = new List<AutomationElement>();
+                candidates.AddRange(FindDescendantsByType(cbCamera, ControlType.ListItem));
+                if (candidates.Count == 0)
+                {
+                    foreach (var w in GetTopWindows(procId))
+                        candidates.AddRange(FindDescendantsByType(w, ControlType.ListItem));
+                }
+                if (candidates.Count == 0)
+                    candidates.AddRange(FindDescendantsByType(AutomationElement.RootElement, ControlType.ListItem));
+
+                AutomationElement bestMatch = null;
+                string bestText = "";
+                var seen = new List<string>();
+                foreach (var item in candidates)
+                {
+                    string text = SafeName(item).Trim();
+                    if (string.IsNullOrEmpty(text))
+                    {
+                        var childTxt = FindDescendantsByType(item, ControlType.Text)
+                            .Select(SafeName)
+                            .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+                        if (!string.IsNullOrEmpty(childTxt)) text = childTxt.Trim();
+                    }
+                    if (!string.IsNullOrEmpty(text)) seen.Add(text);
+
+                    if (MatchesLoadedCameraText(text, target, true))
+                    {
+                        bestMatch = item;
+                        bestText = text;
+                        break;
+                    }
+                    if (bestMatch == null && MatchesLoadedCameraText(text, target, false))
+                    {
+                        bestMatch = item;
+                        bestText = text;
+                    }
+                }
+
+                if (bestMatch != null)
+                {
+                    SelectOrClick(bestMatch);
+                    Thread.Sleep(150);
+                    if (ecObj != null)
+                    {
+                        try { ((ExpandCollapsePattern)ecObj).Collapse(); } catch { }
+                    }
+                    // Commit cbCamera_LostFocus so File name (cbFileName) updates to match the selected camera
+                    try
+                    {
+                        cbCamera.SetFocus();
+                        System.Windows.Forms.SendKeys.SendWait("{TAB}");
+                    }
+                    catch { }
+                    Thread.Sleep(300);
+                    log("    Selected Camera in EXPORT VIDEOS (cbCamera): " + bestText);
+                    return true;
+                }
+
+                if (ecObj != null)
+                {
+                    try { ((ExpandCollapsePattern)ecObj).Collapse(); } catch { }
+                }
+                log("    [WARN] No match for '" + target.DisplayLabel + "' in cbCamera. Items: " + string.Join(" | ", seen));
+                return false;
+            }
+            catch (Exception ex)
+            {
+                log("    [WARN] cbCamera selection error: " + ex.Message);
+                return false;
+            }
+        }
+
+        private static bool IsWindowLoading(AutomationElement win)
+        {
+            try
+            {
+                foreach (var t in FindDescendantsByType(win, ControlType.Text))
+                {
+                    if (!IsVisibleSafe(t)) continue;
+                    if (SafeName(t).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+                foreach (var p in FindDescendantsByType(win, ControlType.ProgressBar))
+                {
+                    if (!IsVisibleSafe(p)) continue;
+                    if (SafeName(p).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        SafeId(p).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void WaitForExportVideosReady(AutomationElement expWin, Action<string> log, CancellationToken ct)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            bool loggedWait = false;
+            while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+            {
+                bool loading = IsWindowLoading(expWin);
+                var acc = FindElementByAutomationId(expWin, "btnAccept")
+                          ?? FindElementByExactName(expWin, ControlType.Button, "Accept");
+                if (!loading && acc != null && IsEnabledSafe(acc))
+                {
+                    if (loggedWait) log("    EXPORT VIDEOS ready.");
+                    return;
+                }
+                if (loading && !loggedWait)
+                {
+                    loggedWait = true;
+                    log("    Waiting for EXPORT VIDEOS 'Loading...' to finish...");
+                }
+                Thread.Sleep(250);
+            }
+        }
+
+        private static void SetElementTextAndCommit(AutomationElement el, string text)
+        {
+            SetElementText(el, text);
+            try
+            {
+                el.SetFocus();
+                Thread.Sleep(50);
+                if (!string.Equals(SafeValueOrName(el).Trim(), text, StringComparison.OrdinalIgnoreCase))
+                {
+                    System.Windows.Forms.SendKeys.SendWait("^a");
+                    Thread.Sleep(40);
+                    System.Windows.Forms.SendKeys.SendWait(EscapeSendKeys(text));
+                    Thread.Sleep(40);
+                }
+                System.Windows.Forms.SendKeys.SendWait("{TAB}");
+            }
+            catch { }
+        }
+
+        private static void ApplyVersion0CExportDateTime(AutomationElement expWin, DateTime? customStart, DateTime? customEnd, Action<string> log)
+        {
+            var chkDt = FindElementByAutomationId(expWin, "cbDateTime")
+                        ?? FindElementByNameContains(expWin, ControlType.CheckBox, "Date", false);
+            if (chkDt != null && IsEnabledSafe(chkDt))
+            {
+                try
+                {
+                    object togObj;
+                    if (chkDt.TryGetCurrentPattern(TogglePattern.Pattern, out togObj))
+                    {
+                        var tog = (TogglePattern)togObj;
+                        if (tog.Current.ToggleState != ToggleState.On)
+                        {
+                            tog.Toggle();
+                            Thread.Sleep(250);
+                        }
+                    }
+                    else
+                    {
+                        ClickElementReliable(chkDt, expWin);
+                        Thread.Sleep(250);
+                    }
+                }
+                catch { }
+            }
+
+            var allEdits = FindDescendantsByType(expWin, ControlType.Edit).Where(IsEnabledSafe).ToList();
+            var dateEdits = allEdits.Where(e => Regex.IsMatch(SafeValueOrName(e).Trim(), @"^\d{2}[-/]\d{2}[-/]\d{4}$")).ToList();
+            var timeEdits = allEdits.Where(e => Regex.IsMatch(SafeValueOrName(e).Trim(), @"^\d{2}:\d{2}(:\d{2})?$")).ToList();
+
+            if (customStart.HasValue)
+            {
+                DateTime startDt = customStart.Value;
+                DateTime endDt = customEnd.HasValue && customEnd.Value > startDt
+                    ? customEnd.Value
+                    : startDt.AddMinutes(59).AddSeconds(59);
+
+                if (dateEdits.Count >= 2 && timeEdits.Count >= 2)
+                {
+                    SetElementTextAndCommit(dateEdits[0], startDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(timeEdits[0], startDt.ToString("HH:mm:ss"));
+                    SetElementTextAndCommit(dateEdits[1], endDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(timeEdits[1], endDt.ToString("HH:mm:ss"));
+                    log(string.Format("    Set export range: {0:dd-MM-yyyy HH:mm:ss} -> {1:dd-MM-yyyy HH:mm:ss}", startDt, endDt));
+                }
+                return;
+            }
+
+            if (timeEdits.Count >= 2)
+            {
+                string startDateStr = dateEdits.Count >= 1 ? SafeValueOrName(dateEdits[0]).Trim() : DateTime.Today.ToString("dd-MM-yyyy");
+                string startTimeStr = SafeValueOrName(timeEdits[0]).Trim();
+
+                DateTime parsedStart;
+                if (DateTime.TryParseExact(
+                    startDateStr + " " + startTimeStr,
+                    new[] { "dd-MM-yyyy HH:mm:ss", "dd-MM-yyyy HH:mm", "dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm" },
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None,
+                    out parsedStart))
+                {
+                    DateTime endDt = parsedStart.AddMinutes(59).AddSeconds(59);
+                    if (dateEdits.Count >= 2 && endDt.Date != parsedStart.Date)
+                        SetElementTextAndCommit(dateEdits[1], endDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(timeEdits[1], endDt.ToString("HH:mm:ss"));
+                    log(string.Format("    Set End time (+59m 59s): {0:dd-MM-yyyy HH:mm:ss} -> {1:dd-MM-yyyy HH:mm:ss}", parsedStart, endDt));
+                }
+                else
+                {
+                    TimeSpan ts;
+                    if (TimeSpan.TryParse(startTimeStr, out ts))
+                    {
+                        TimeSpan endTs = ts + TimeSpan.FromMinutes(59) + TimeSpan.FromSeconds(59);
+                        string endTimeStr = string.Format("{0:D2}:{1:D2}:{2:D2}", endTs.Hours, endTs.Minutes, endTs.Seconds);
+                        SetElementTextAndCommit(timeEdits[1], endTimeStr);
+                        log(string.Format("    Set End time (+59m 59s): {0} -> {1}", startTimeStr, endTimeStr));
+                    }
+                }
+            }
+        }
+
+        private static void ApplyVersion0EExportDateTime(AutomationElement expWin, DateTime? customStart, DateTime? customEnd, Action<string> log)
+        {
+            var allEdits = FindDescendantsByType(expWin, ControlType.Edit).Where(IsEnabledSafe).ToList();
+            var dateEdits = allEdits.Where(e => Regex.IsMatch(SafeValueOrName(e).Trim(), @"^\d{2}[-/]\d{2}[-/]\d{4}$")).ToList();
+            var timeEdits = allEdits.Where(e => Regex.IsMatch(SafeValueOrName(e).Trim(), @"^\d{2}:\d{2}(:\d{2})?$")).ToList();
+
+            if (customStart.HasValue)
+            {
+                DateTime startDt = customStart.Value;
+                DateTime endDt = customEnd.HasValue && customEnd.Value > startDt
+                    ? customEnd.Value
+                    : startDt.AddMinutes(59).AddSeconds(59);
+
+                if (dateEdits.Count >= 2 && timeEdits.Count >= 2)
+                {
+                    SetElementTextAndCommit(dateEdits[0], startDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(timeEdits[0], startDt.ToString("HH:mm:ss"));
+                    SetElementTextAndCommit(dateEdits[1], endDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(timeEdits[1], endDt.ToString("HH:mm:ss"));
+                    log(string.Format("    Set export range: {0:dd-MM-yyyy HH:mm:ss} -> {1:dd-MM-yyyy HH:mm:ss}", startDt, endDt));
+                }
+                return;
+            }
+
+            if (timeEdits.Count >= 2)
+            {
+                string startDateStr = dateEdits.Count >= 1 ? SafeValueOrName(dateEdits[0]).Trim() : DateTime.Today.ToString("dd-MM-yyyy");
+                string startTimeStr = SafeValueOrName(timeEdits[0]).Trim();
+                DateTime parsedStart;
+                if (DateTime.TryParseExact(
+                    startDateStr + " " + startTimeStr,
+                    new[] { "dd-MM-yyyy HH:mm:ss", "dd-MM-yyyy HH:mm", "dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm" },
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None,
+                    out parsedStart))
+                {
+                    DateTime endDt = parsedStart.AddMinutes(59).AddSeconds(59);
+                    if (dateEdits.Count >= 2 && endDt.Date != parsedStart.Date)
+                        SetElementTextAndCommit(dateEdits[1], endDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(timeEdits[1], endDt.ToString("HH:mm:ss"));
+                    log(string.Format("    Set End time (+59m 59s): {0:dd-MM-yyyy HH:mm:ss} -> {1:dd-MM-yyyy HH:mm:ss}", parsedStart, endDt));
+                }
+                else
+                {
+                    TimeSpan ts;
+                    if (TimeSpan.TryParse(startTimeStr, out ts))
+                    {
+                        TimeSpan endTs = ts + TimeSpan.FromMinutes(59) + TimeSpan.FromSeconds(59);
+                        string endTimeStr = string.Format("{0:D2}:{1:D2}:{2:D2}", endTs.Hours, endTs.Minutes, endTs.Seconds);
+                        SetElementTextAndCommit(timeEdits[1], endTimeStr);
+                        log(string.Format("    Set End time (+59m 59s): {0} -> {1}", startTimeStr, endTimeStr));
+                    }
+                }
+            }
+            else if (allEdits.Count >= 4)
+            {
+                string startDateStr = SafeValueOrName(allEdits[0]).Trim();
+                string startTimeStr = SafeValueOrName(allEdits[1]).Trim();
+                DateTime parsedStart;
+                if (DateTime.TryParseExact(
+                    startDateStr + " " + startTimeStr,
+                    new[] { "dd-MM-yyyy HH:mm:ss", "dd-MM-yyyy HH:mm", "dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm" },
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None,
+                    out parsedStart))
+                {
+                    DateTime endDt = parsedStart.AddMinutes(59).AddSeconds(59);
+                    if (endDt.Date != parsedStart.Date)
+                        SetElementTextAndCommit(allEdits[2], endDt.ToString("dd-MM-yyyy"));
+                    SetElementTextAndCommit(allEdits[3], endDt.ToString("HH:mm:ss"));
+                    log(string.Format("    Set End time (+59m 59s): {0:dd-MM-yyyy HH:mm:ss} -> {1:dd-MM-yyyy HH:mm:ss}", parsedStart, endDt));
+                }
+            }
+        }
+
+        private static string SafeValueOrName(AutomationElement el)
+        {
+            try
+            {
+                object valObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
+                {
+                    string v = ((ValuePattern)valObj).Current.Value;
+                    if (!string.IsNullOrEmpty(v)) return v;
+                }
+            }
+            catch { }
+            return SafeName(el);
+        }
+
+        private static AutomationElement FindExportProgressPopup(int procId, AutomationElement mainWin, AutomationElement expWin)
+        {
+            var byTitle = FindWindowByTitle(procId, "Files export")
+                          ?? FindWindowByTitle(procId, "Exporting")
+                          ?? FindWindowByTitle(procId, "Export progress");
+            if (byTitle != null && !byTitle.Equals(mainWin) && !byTitle.Equals(expWin))
+                return byTitle;
+
+            foreach (var w in GetTopWindows(procId))
+            {
+                if (w.Equals(mainWin) || w.Equals(expWin)) continue;
+                string title = SafeName(w);
+                if (title.IndexOf("EXPORT VIDEOS", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (FindElementByAutomationId(w, "btnClose") != null ||
+                    FindElementByAutomationId(w, "btnCancelProgress") != null)
+                    return w;
+            }
+            return null;
+        }
+
+        private static void WaitAndCloseExportProgressPopup(int procId, AutomationElement mainWin, AutomationElement expWin, Action<string> log, CancellationToken ct)
+        {
+            AutomationElement progWin = null;
+            var appearDeadline = DateTime.UtcNow.AddSeconds(12);
+            while (DateTime.UtcNow < appearDeadline && !ct.IsCancellationRequested)
+            {
+                progWin = FindExportProgressPopup(procId, mainWin, expWin);
+                if (progWin != null) break;
+                Thread.Sleep(300);
+            }
+
+            if (progWin == null)
+            {
+                log("    Export progress popup did not appear (export may have completed immediately).");
+                Thread.Sleep(1500);
+                return;
+            }
+
+            log("    Export progress popup active ('" + SafeName(progWin) + "')...");
+            string lastText = "";
+            var finishDeadline = DateTime.UtcNow.AddMinutes(30);
+            while (DateTime.UtcNow < finishDeadline && !ct.IsCancellationRequested)
+            {
+                var live = FindExportProgressPopup(procId, mainWin, expWin);
+                if (live == null)
+                {
+                    log("    Export progress popup closed.");
+                    break;
+                }
+
+                string txt = CollectAllText(live).Replace("\r", " ").Replace("\n", " | ").Trim();
+                if (!string.IsNullOrEmpty(txt) && txt != lastText)
+                {
+                    lastText = txt;
+                    log("    " + txt);
+                }
+
+                // Auto-accept overwrite warning if one appears ("File already exists. Do you want to overwrite it?")
+                DismissOverwriteWarningIfPresent(procId, log);
+
+                var closeBtn = FindElementByAutomationId(live, "btnClose")
+                               ?? FindElementByExactName(live, ControlType.Button, "Close")
+                               ?? FindElementByExactName(live, ControlType.Button, "OK");
+                if (closeBtn != null && IsEnabledSafe(closeBtn))
+                {
+                    log("    Export complete — closing progress popup...");
+                    ClickElementReliable(closeBtn, live);
+                    Thread.Sleep(400);
+                    DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                    if (FindExportProgressPopup(procId, mainWin, expWin) != null)
+                        MouseClickCenter(closeBtn, live);
+                    Thread.Sleep(400);
+                    DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                    break;
+                }
+
+                Thread.Sleep(600);
+            }
+        }
+
+        private static void DismissOverwriteWarningIfPresent(int procId, Action<string> log)
+        {
+            try
+            {
+                var candidates = new List<AutomationElement>(GetTopWindows(procId));
+                var ownedWarn = FindWindowByTitle(procId, "Warning");
+                if (ownedWarn != null) candidates.Add(ownedWarn);
+
+                foreach (var w in candidates)
+                {
+                    string title = SafeName(w);
+                    if (title.IndexOf("Warning", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string body = CollectAllText(w);
+                    if (body.IndexOf("already exists", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("overwrite", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        var okBtn = FindElementByExactName(w, ControlType.Button, "OK")
+                                    ?? FindElementByExactName(w, ControlType.Button, "Yes")
+                                    ?? FindElementByAutomationId(w, "btnAccept");
+                        if (okBtn != null && IsEnabledSafe(okBtn))
+                        {
+                            log("    File already exists warning detected — clicking OK to overwrite.");
+                            ClickElementReliable(okBtn, w);
+                            Thread.Sleep(300);
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static bool DismissCloseConfirmationIfPresent(int procId, AutomationElement mainWin, Action<string> log)
+        {
+            bool dismissedAny = false;
+            try
+            {
+                var topWins = GetTopWindows(procId);
+                var candidates = new List<AutomationElement>(topWins);
+                foreach (var tw in topWins)
+                {
+                    try
+                    {
+                        var children = tw.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
+                        foreach (AutomationElement ch in children)
+                            candidates.Add(ch);
+                    }
+                    catch { }
+                }
+
+                foreach (var w in candidates)
+                {
+                    if (w == null || (mainWin != null && w.Equals(mainWin))) continue;
+                    string title = SafeName(w);
+                    if (title.IndexOf("Save As", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("Video Management Tool", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("User login", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("About VMT", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+
+                    var yesBtn = FindElementByExactName(w, ControlType.Button, "Yes")
+                                 ?? FindElementByAutomationId(w, "btnYes")
+                                 ?? FindElementByAutomationId(w, "6");
+                    if (yesBtn == null || !IsEnabledSafe(yesBtn)) continue;
+
+                    var noBtn = FindElementByExactName(w, ControlType.Button, "No")
+                                ?? FindElementByAutomationId(w, "btnNo")
+                                ?? FindElementByAutomationId(w, "7");
+                    string body = CollectAllText(w);
+                    bool looksLikeClosePrompt =
+                        noBtn != null ||
+                        body.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("want to", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("sure", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("confirm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("exit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("export", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("Warning", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("Question", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("Confirm", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!looksLikeClosePrompt) continue;
+
+                    log("    Close confirmation popup detected ('" + title + "') — clicking Yes...");
+                    FocusWindow(w);
+                    ClickElementReliable(yesBtn, w);
+                    Thread.Sleep(300);
+                    if (IsVisibleSafe(yesBtn))
+                        MouseClickCenter(yesBtn, w);
+                    Thread.Sleep(250);
+                    dismissedAny = true;
+                }
+            }
+            catch { }
+            return dismissedAny;
+        }
+
+        private static void EnsureExportVideosDialogClosed(int procId, AutomationElement mainWin, Action<string> log, CancellationToken ct)
+        {
+            DismissCloseConfirmationIfPresent(procId, mainWin, log);
+
+            // Give EXPORT VIDEOS up to 1.5s to close on its own first
+            var selfClose = DateTime.UtcNow.AddMilliseconds(1500);
+            while (DateTime.UtcNow < selfClose && !ct.IsCancellationRequested)
+            {
+                DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                if (FindWindowByTitle(procId, "Export Video") == null)
+                    return;
+                Thread.Sleep(250);
+            }
+
+            var expWin = FindWindowByTitle(procId, "Export Video");
+            if (expWin == null || expWin.Equals(mainWin)) return;
+
+            var cancelBtn = FindElementByExactName(expWin, ControlType.Button, "Cancel")
+                            ?? FindElementByExactName(expWin, ControlType.Button, "Close");
+            if (cancelBtn != null && IsEnabledSafe(cancelBtn))
+            {
+                log("    Closing 'EXPORT VIDEOS' window before next camera...");
+                FocusWindow(expWin);
+                ClickElementReliable(cancelBtn, expWin);
+                Thread.Sleep(300);
+                DismissCloseConfirmationIfPresent(procId, mainWin, log);
+            }
+
+            if (FindWindowByTitle(procId, "Export Video") != null)
+            {
+                try
+                {
+                    object wpObj;
+                    if (expWin.TryGetCurrentPattern(WindowPattern.Pattern, out wpObj))
+                        ((WindowPattern)wpObj).Close();
+                }
+                catch { }
+                Thread.Sleep(300);
+                DismissCloseConfirmationIfPresent(procId, mainWin, log);
+            }
+
+            var closeDeadline = DateTime.UtcNow.AddSeconds(4);
+            while (DateTime.UtcNow < closeDeadline && !ct.IsCancellationRequested)
+            {
+                DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                if (FindWindowByTitle(procId, "Export Video") == null)
+                    break;
+                Thread.Sleep(250);
+            }
+        }
+
+        private static void CloseLeftoverExportDialogs(int procId, AutomationElement mainWin, Action<string> log, CancellationToken ct)
+        {
+            try
+            {
+                DismissOverwriteWarningIfPresent(procId, log);
+                DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                var prog = FindExportProgressPopup(procId, mainWin, null);
+                if (prog != null)
+                {
+                    var closeBtn = FindElementByAutomationId(prog, "btnClose")
+                                   ?? FindElementByExactName(prog, ControlType.Button, "Close")
+                                   ?? FindElementByExactName(prog, ControlType.Button, "Cancel");
+                    if (closeBtn != null && IsEnabledSafe(closeBtn))
+                    {
+                        FocusWindow(prog);
+                        ClickElementReliable(closeBtn, prog);
+                        Thread.Sleep(300);
+                        DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                    }
+                }
+                EnsureExportVideosDialogClosed(procId, mainWin, log, ct);
+                DismissCloseConfirmationIfPresent(procId, mainWin, log);
+            }
+            catch { }
+        }
+
+        private static void WaitAndCloseLegacyFilesExportPopup(int procId, AutomationElement mainWin, AutomationElement expWin, Action<string> log, CancellationToken ct)
+        {
+            AutomationElement waitExpStart = null;
+            var startDeadline = DateTime.UtcNow.AddSeconds(12);
+            while (DateTime.UtcNow < startDeadline && !ct.IsCancellationRequested)
+            {
+                waitExpStart = FindWindowByTitle(procId, "Files export") ?? FindExportProgressPopup(procId, mainWin, expWin);
+                if (waitExpStart != null) break;
+                Thread.Sleep(300);
+            }
+            if (waitExpStart != null)
+            {
+                FocusWindow(waitExpStart);
+                log("    Exporting started ('FILES EXPORT' dialog active)...");
+                string lastProg = "";
+                while (!ct.IsCancellationRequested)
+                {
+                    var live = FindWindowByTitle(procId, "Files export") ?? FindExportProgressPopup(procId, mainWin, expWin);
+                    if (live == null) break;
+
+                    string txt = CollectAllText(live).Replace("\r", " ").Replace("\n", " | ").Trim();
+                    if (!string.IsNullOrEmpty(txt) && txt != lastTextSafe(lastProg))
+                    {
+                        var mProg = Regex.Match(txt, @"Downloading file\s+\d+\s+of\s+\d+|Exporting files|Exportiing Video Completed|Exporting Video Completed", RegexOptions.IgnoreCase);
+                        if (mProg.Success && txt != lastProg)
+                        {
+                            lastProg = txt;
+                            log("    " + txt);
+                        }
+                    }
+
+                    var closeBtn = FindElementByAutomationId(live, "btnClose")
+                                   ?? FindElementByExactName(live, ControlType.Button, "Close")
+                                   ?? FindElementByExactName(live, ControlType.Button, "OK");
+                    if (closeBtn != null && IsEnabledSafe(closeBtn))
+                    {
+                        log("    Export complete — clicking Close...");
+                        FocusWindow(live);
+                        ClickElementReliable(closeBtn, live);
+                        Thread.Sleep(450);
+                        DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                        var stillOpen = FindWindowByTitle(procId, "Files export") ?? FindExportProgressPopup(procId, mainWin, expWin);
+                        if (stillOpen != null)
+                        {
+                            FocusWindow(stillOpen);
+                            MouseClickCenter(closeBtn, stillOpen);
+                        }
+                        var closeWait = DateTime.UtcNow.AddSeconds(3.5);
+                        while (DateTime.UtcNow < closeWait && !ct.IsCancellationRequested)
+                        {
+                            DismissCloseConfirmationIfPresent(procId, mainWin, log);
+                            if (FindWindowByTitle(procId, "Files export") == null &&
+                                FindExportProgressPopup(procId, mainWin, expWin) == null)
+                                break;
+                            Thread.Sleep(250);
+                        }
+                        break;
+                    }
+                    Thread.Sleep(700);
+                }
+            }
+            else
+            {
+                Thread.Sleep(1500);
+            }
+        }
+
+        private static string lastTextSafe(string s) { return s ?? ""; }
+
+        private static AutomationElement FindSaveAsDialogWindow(int procId, AutomationElement expWin, AutomationElement mainWin)
+        {
+            var owned = FindWindowByTitle(procId, "Save As");
+            if (owned != null && !owned.Equals(expWin) && !owned.Equals(mainWin))
+                return owned;
+
+            try
+            {
+                var rootDlgs = AutomationElement.RootElement.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ClassNameProperty, "#32770"));
+                foreach (AutomationElement d in rootDlgs)
+                {
+                    string title = SafeName(d);
+                    if (title.IndexOf("Save As", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("Save", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return d;
+                }
+            }
+            catch { }
+
+            foreach (var parent in new[] { expWin, mainWin })
+            {
+                if (parent == null) continue;
+                try
+                {
+                    var childDlgs = parent.FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ClassNameProperty, "#32770"));
+                    foreach (AutomationElement d in childDlgs)
+                    {
+                        string title = SafeName(d);
+                        if (string.IsNullOrEmpty(title) ||
+                            title.IndexOf("Save", StringComparison.OrdinalIgnoreCase) >= 0)
+                            return d;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static AutomationElement FindSaveFileNameEdit(AutomationElement dlg)
+        {
+            var byName = FindElementByNameContains(dlg, ControlType.Edit, "File name", false);
+            if (byName != null && IsEnabledSafe(byName)) return byName;
+
+            foreach (var cb in FindDescendantsByType(dlg, ControlType.ComboBox))
+            {
+                string nm = SafeName(cb);
+                string id = SafeId(cb);
+                if (nm.IndexOf("File name", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    id.IndexOf("FileName", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    var ed = FindDescendantsByType(cb, ControlType.Edit).FirstOrDefault(IsEnabledSafe);
+                    if (ed != null) return ed;
+                }
+            }
+
+            var byId1001 = FindElementByAutomationId(dlg, "1001");
+            if (byId1001 != null && IsEnabledSafe(byId1001)) return byId1001;
+
+            return FindDescendantsByType(dlg, ControlType.Edit).LastOrDefault(IsEnabledSafe);
+        }
+
+        private static bool FillSaveAsDialogKeepName(
+            int procId,
+            AutomationElement expWin,
+            AutomationElement mainWin,
+            string targetFolder,
+            string fallbackFileName,
+            out string fullMp4Path,
+            Action<string> log,
+            CancellationToken ct)
+        {
+            fullMp4Path = Path.Combine(targetFolder, fallbackFileName);
+            var deadline = DateTime.UtcNow.AddSeconds(12);
+            while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+            {
+                try
+                {
+                    var d = FindSaveAsDialogWindow(procId, expWin, mainWin);
+                    if (d != null)
+                    {
+                        FocusWindow(d);
+                        Thread.Sleep(200);
+
+                        var fileEdit = FindSaveFileNameEdit(d);
+                        if (fileEdit != null)
+                        {
+                            string prefilled = Path.GetFileName(SafeValueOrName(fileEdit).Trim());
+                            string chosenName = string.IsNullOrWhiteSpace(prefilled) ? fallbackFileName : prefilled;
+                            string verifyName = chosenName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+                                ? chosenName
+                                : chosenName + ".mp4";
+                            fullMp4Path = Path.Combine(targetFolder, verifyName);
+
+                            if (!Directory.Exists(targetFolder))
+                                Directory.CreateDirectory(targetFolder);
+
+                            // 1. Navigate the Save As address bar directly to targetFolder (Alt+D -> path -> Enter)
+                            try
+                            {
+                                FocusWindow(d);
+                                Thread.Sleep(120);
+                                System.Windows.Forms.SendKeys.SendWait("%d");
+                                Thread.Sleep(180);
+                                System.Windows.Forms.SendKeys.SendWait(EscapeSendKeys(targetFolder) + "{ENTER}");
+                                Thread.Sleep(450);
+                            }
+                            catch { }
+
+                            // 2. Focus File name box and type exact filename (real keystrokes so IFileSaveDialog updates)
+                            fileEdit = FindSaveFileNameEdit(d) ?? fileEdit;
+                            MouseClickCenter(fileEdit, d);
+                            Thread.Sleep(100);
+                            System.Windows.Forms.SendKeys.SendWait("^a");
+                            Thread.Sleep(60);
+                            System.Windows.Forms.SendKeys.SendWait(EscapeSendKeys(verifyName));
+                            Thread.Sleep(180);
+
+                            var saveBtn = FindElementByExactName(d, ControlType.Button, "Save")
+                                          ?? FindElementByAutomationId(d, "1");
+                            if (saveBtn != null) ClickElementReliable(saveBtn, d);
+                            else System.Windows.Forms.SendKeys.SendWait("{ENTER}");
+
+                            log("    Saving MP4 (keeping VMT name): " + fullMp4Path);
+                            Thread.Sleep(500);
+
+                            var confirm = FindWindowByTitle(procId, "Confirm Save As");
+                            if (confirm != null)
+                            {
+                                var yesBtn = FindElementByExactName(confirm, ControlType.Button, "Yes");
+                                if (yesBtn != null) ClickElementReliable(yesBtn, confirm);
+                                Thread.Sleep(300);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+                Thread.Sleep(350);
+            }
+            return false;
         }
 
         private static bool FillSaveAsDialog(string fullMp4Path, Action<string> log, CancellationToken ct)
@@ -1205,19 +2226,646 @@ namespace VbCctvDownloader
             return false;
         }
 
+        private static string NormalizeVersionCode(string raw)
+        {
+            string s = (raw ?? "").Trim().ToUpperInvariant();
+            if (s == "OC") return "0C";
+            if (s == "OE") return "0E";
+            return s;
+        }
+
+        private static bool VerifyAndResolveVmtVersion(
+            Process proc,
+            AutomationElement mainWin,
+            AppSettings settings,
+            Action<string> log,
+            CancellationToken ct,
+            out bool isVersion0C,
+            out string errorMessage)
+        {
+            errorMessage = "";
+            string selected = NormalizeVersionCode(settings != null ? settings.VmtVersionMode : "0C");
+            if (selected != "0C" && selected != "0E") selected = "0C";
+            isVersion0C = (selected == "0C");
+
+            string detectedRaw = "";
+            try
+            {
+                var aboutWin = FindWindowByTitle(proc.Id, "ABOUT VMT");
+                bool openedHere = false;
+                if (aboutWin == null)
+                {
+                    var aboutBtn = FindElementByAutomationId(mainWin, "mniInfoVersion")
+                                   ?? FindBestClickableByText(mainWin, "About VMT", true);
+                    if (aboutBtn != null)
+                    {
+                        ClickElementReliable(aboutBtn, mainWin);
+                        aboutWin = WaitForWindow(proc.Id, "ABOUT VMT", 3, ct);
+                        openedHere = aboutWin != null;
+                    }
+                }
+
+                if (aboutWin != null)
+                {
+                    string txt = CollectAllText(aboutWin);
+                    var m = Regex.Match(txt, @"Version\s*:\s*([A-Za-z0-9.\-_]+)", RegexOptions.IgnoreCase);
+                    if (m.Success)
+                        detectedRaw = m.Groups[1].Value.Trim();
+
+                    if (openedHere)
+                    {
+                        var acc = FindElementByAutomationId(aboutWin, "btnAccept")
+                                  ?? FindElementByExactName(aboutWin, ControlType.Button, "Accept");
+                        if (acc != null) ClickOrInvoke(acc);
+                        WaitForWindowToClose(proc.Id, "ABOUT VMT", 2, ct);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                log("[WARN] Could not read 'About VMT' dialog: " + ex.Message);
+            }
+
+            if (string.IsNullOrWhiteSpace(detectedRaw))
+            {
+                errorMessage = "Could not verify VMT_M version from 'About VMT' dialog.";
+                return false;
+            }
+
+            string detectedNorm = NormalizeVersionCode(detectedRaw);
+            if (!string.Equals(detectedNorm, selected, StringComparison.OrdinalIgnoreCase) &&
+                !detectedNorm.StartsWith(selected, StringComparison.OrdinalIgnoreCase))
+            {
+                errorMessage = string.Format(
+                    "VMT_M version mismatch: selected '{0}' in app, but VMT_M About reports '{1}'. Switch the VMT Version dropdown at the top and try again.",
+                    selected, detectedRaw);
+                return false;
+            }
+
+            _version0CCache[proc.Id] = isVersion0C;
+            log(string.Format("Verified VMT_M version '{0}' matches selected '{1}' ({2}).",
+                detectedRaw, selected, isVersion0C ? "Play -> Wait Loading -> EXPORT -> Stop" : "Double-click -> Verify center -> EXPORT -> Save As"));
+            return true;
+        }
+
+        private static bool DetectIsVersion0C(Process proc, AutomationElement mainWin, AppSettings settings, Action<string> log, CancellationToken ct)
+        {
+            string mode = settings != null && !string.IsNullOrWhiteSpace(settings.VmtVersionMode)
+                ? settings.VmtVersionMode.Trim()
+                : "Auto";
+
+            if (string.Equals(mode, "0C", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "OC", StringComparison.OrdinalIgnoreCase))
+            {
+                log("Using VMT_M version: 0C (Play -> Wait Loading -> EXPORT -> Stop).");
+                return true;
+            }
+            if (string.Equals(mode, "0E", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "OE", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "Standard", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "Legacy", StringComparison.OrdinalIgnoreCase))
+            {
+                log("Using VMT_M version: 0E (Direct EXPORT).");
+                return false;
+            }
+
+            bool cached;
+            if (_version0CCache.TryGetValue(proc.Id, out cached))
+                return cached;
+
+            bool is0C = false;
+            try
+            {
+                var aboutWin = FindWindowByTitle(proc.Id, "ABOUT VMT");
+                bool openedHere = false;
+                if (aboutWin == null)
+                {
+                    var aboutBtn = FindElementByAutomationId(mainWin, "mniInfoVersion")
+                                   ?? FindBestClickableByText(mainWin, "About VMT", true);
+                    if (aboutBtn != null)
+                    {
+                        ClickElementReliable(aboutBtn, mainWin);
+                        aboutWin = WaitForWindow(proc.Id, "ABOUT VMT", 3, ct);
+                        openedHere = aboutWin != null;
+                    }
+                }
+
+                if (aboutWin != null)
+                {
+                    string txt = CollectAllText(aboutWin);
+                    is0C = Regex.IsMatch(txt, @"Version\s*:\s*0C\b", RegexOptions.IgnoreCase);
+                    if (openedHere)
+                    {
+                        var acc = FindElementByAutomationId(aboutWin, "btnAccept")
+                                  ?? FindElementByExactName(aboutWin, ControlType.Button, "Accept");
+                        if (acc != null) ClickOrInvoke(acc);
+                        WaitForWindowToClose(proc.Id, "ABOUT VMT", 2, ct);
+                    }
+                    log("Detected VMT_M version: " + (is0C
+                        ? "0C (Play -> Wait Loading -> EXPORT -> Stop enabled)."
+                        : "non-0C (Direct EXPORT mode)."));
+                }
+                else
+                {
+                    log("[WARN] Could not verify VMT_M version via 'About VMT' — using Direct EXPORT mode (non-0C).");
+                }
+            }
+            catch (Exception ex)
+            {
+                log("[WARN] Version check failed (" + ex.Message + ") — using Direct EXPORT mode.");
+            }
+
+            _version0CCache[proc.Id] = is0C;
+            return is0C;
+        }
+
+        private static string GetTreeParentCoachLabel(AutomationElement camNode)
+        {
+            try
+            {
+                var parent = TreeWalker.ControlViewWalker.GetParent(camNode);
+                if (parent != null && parent.Current.ControlType == ControlType.TreeItem)
+                    return GetTreeItemLabel(parent);
+            }
+            catch { }
+            return "";
+        }
+
+        private static AutomationElement FindMatchingCameraLeaf(AutomationElement mainWin, LoadedVmtCamera target)
+        {
+            var leaves = GetCameraLeafNodes(mainWin);
+            var exactCoachAndCam = leaves.FirstOrDefault(c =>
+                string.Equals(GetTreeItemLabel(c), target.Camera, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(GetTreeParentCoachLabel(c), target.Coach, StringComparison.OrdinalIgnoreCase));
+            if (exactCoachAndCam != null) return exactCoachAndCam;
+
+            var byCam = leaves.FirstOrDefault(c =>
+                string.Equals(GetTreeItemLabel(c), target.Camera, StringComparison.OrdinalIgnoreCase));
+            if (byCam != null) return byCam;
+
+            return target.Index >= 0 && target.Index < leaves.Count ? leaves[target.Index] : null;
+        }
+
+        private static AutomationElement GetTreeItemClickTarget(AutomationElement treeItem)
+        {
+            try
+            {
+                var directTexts = treeItem.FindAll(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                foreach (AutomationElement t in directTexts)
+                {
+                    if (IsVisibleSafe(t) && !string.IsNullOrWhiteSpace(SafeName(t)))
+                        return t;
+                }
+
+                var children = treeItem.FindAll(TreeScope.Children, Condition.TrueCondition);
+                foreach (AutomationElement ch in children)
+                {
+                    if (ch.Current.ControlType == ControlType.TreeItem) continue;
+                    if (ch.Current.ControlType == ControlType.Text && IsVisibleSafe(ch) && !string.IsNullOrWhiteSpace(SafeName(ch)))
+                        return ch;
+                    foreach (var t in FindDescendantsByType(ch, ControlType.Text))
+                    {
+                        if (IsVisibleSafe(t) && !string.IsNullOrWhiteSpace(SafeName(t)))
+                            return t;
+                    }
+                }
+            }
+            catch { }
+            return treeItem;
+        }
+
+        private static string GetTreeItemLabel(AutomationElement treeItem)
+        {
+            string direct = SafeName(treeItem).Trim();
+            if (!string.IsNullOrEmpty(direct) &&
+                direct.IndexOf("MediaTreeViewItem", StringComparison.OrdinalIgnoreCase) < 0 &&
+                direct.IndexOf("Items.Count", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return direct;
+            }
+
+            try
+            {
+                var directTexts = treeItem.FindAll(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                foreach (AutomationElement t in directTexts)
+                {
+                    string n = SafeName(t).Trim();
+                    if (!string.IsNullOrEmpty(n)) return n;
+                }
+
+                var children = treeItem.FindAll(TreeScope.Children, Condition.TrueCondition);
+                foreach (AutomationElement ch in children)
+                {
+                    if (ch.Current.ControlType == ControlType.TreeItem) continue;
+                    if (ch.Current.ControlType == ControlType.Text)
+                    {
+                        string n = SafeName(ch).Trim();
+                        if (!string.IsNullOrEmpty(n)) return n;
+                    }
+                    foreach (var t in FindDescendantsByType(ch, ControlType.Text))
+                    {
+                        string n = SafeName(t).Trim();
+                        if (!string.IsNullOrEmpty(n)) return n;
+                    }
+                }
+            }
+            catch { }
+            return direct;
+        }
+
+        private static AutomationElement FindExportButton(AutomationElement mainWin)
+        {
+            // Prioritize the labeled "EXPORT" button above the timeline (never pick the small left-panel 27x27 icon btnExportVideo)
+            return FindElementByExactName(mainWin, ControlType.Button, "EXPORT")
+                   ?? FindElementByNameContains(mainWin, ControlType.Button, "EXPORT", false)
+                   ?? FindBestClickableByText(mainWin, "EXPORT", true)
+                   ?? FindElementByAutomationId(mainWin, "btnExport");
+        }
+
+        private static AutomationElement FindPlayButton(AutomationElement mainWin)
+        {
+            var byId = FindElementByAutomationId(mainWin, "btnPlayVideo");
+            if (byId != null) return byId;
+
+            foreach (var b in FindDescendantsByType(mainWin, ControlType.Button))
+            {
+                string name = SafeName(b).Trim();
+                string help = "";
+                try { help = (b.Current.HelpText ?? "").Trim(); } catch { }
+                if (string.Equals(name, "Play", StringComparison.OrdinalIgnoreCase) ||
+                    (help.IndexOf("Play", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     help.IndexOf("Playback", StringComparison.OrdinalIgnoreCase) < 0 &&
+                     help.IndexOf("Player", StringComparison.OrdinalIgnoreCase) < 0))
+                {
+                    return b;
+                }
+            }
+            return null;
+        }
+
+        private static void StopPlayback(AutomationElement mainWin, Action<string> log)
+        {
+            var stopBtn = FindElementByAutomationId(mainWin, "btnStopVideo");
+            if (stopBtn == null)
+            {
+                foreach (var b in FindDescendantsByType(mainWin, ControlType.Button))
+                {
+                    string name = SafeName(b).Trim();
+                    string help = "";
+                    try { help = (b.Current.HelpText ?? "").Trim(); } catch { }
+                    if (string.Equals(name, "Stop", StringComparison.OrdinalIgnoreCase) ||
+                        help.IndexOf("Stop", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        stopBtn = b;
+                        break;
+                    }
+                }
+            }
+
+            if (stopBtn != null && IsEnabledSafe(stopBtn))
+            {
+                log("    Clicking Stop (" + DescribeElement(stopBtn) + ")...");
+                ClickElementReliable(stopBtn, mainWin);
+                Thread.Sleep(500);
+            }
+        }
+
+        private static bool IsVisibleSafe(AutomationElement el)
+        {
+            try
+            {
+                if (el.Current.IsOffscreen) return false;
+                var r = el.Current.BoundingRectangle;
+                return !r.IsEmpty && r.Width > 0 && r.Height > 0;
+            }
+            catch { return false; }
+        }
+
+        private static bool IsPlayerLoading(int procId, AutomationElement mainWin)
+        {
+            try
+            {
+                foreach (var t in FindDescendantsByType(mainWin, ControlType.Text))
+                {
+                    if (!IsVisibleSafe(t)) continue;
+                    if (SafeName(t).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+
+                foreach (var p in FindDescendantsByType(mainWin, ControlType.ProgressBar))
+                {
+                    if (!IsVisibleSafe(p)) continue;
+                    if (SafeName(p).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        SafeId(p).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+
+                var progById = FindElementByAutomationId(mainWin, "LoadingProgress");
+                if (progById != null && IsVisibleSafe(progById))
+                    return true;
+
+                var wins = AutomationElement.RootElement.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, procId));
+                foreach (AutomationElement w in wins)
+                {
+                    if (w.Equals(mainWin)) continue;
+                    if (SafeName(w).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0 && IsVisibleSafe(w))
+                        return true;
+                    foreach (var t in FindDescendantsByType(w, ControlType.Text))
+                    {
+                        if (!IsVisibleSafe(t)) continue;
+                        if (SafeName(t).IndexOf("Loading", StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void WaitForPlayerLoaded(int procId, AutomationElement mainWin, Action<string> log, CancellationToken ct)
+        {
+            // Give VMT_M a short moment after clicking Play for the bottom-left "Loading..." indicator to appear
+            bool sawLoading = false;
+            var appearDeadline = DateTime.UtcNow.AddMilliseconds(1500);
+            while (DateTime.UtcNow < appearDeadline && !ct.IsCancellationRequested)
+            {
+                if (IsPlayerLoading(procId, mainWin))
+                {
+                    sawLoading = true;
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+
+            if (sawLoading)
+            {
+                log("    Waiting for bottom-left 'Loading...' to finish...");
+                var loadDeadline = DateTime.UtcNow.AddSeconds(45);
+                while (DateTime.UtcNow < loadDeadline && !ct.IsCancellationRequested)
+                {
+                    if (!IsPlayerLoading(procId, mainWin))
+                    {
+                        log("    Video loaded.");
+                        Thread.Sleep(350);
+                        return;
+                    }
+                    Thread.Sleep(300);
+                }
+                log("    [WARN] Timed out waiting for 'Loading...' to clear after 45s — attempting EXPORT.");
+            }
+        }
+
+        /// <summary>
+        /// Selects a camera node, starts playback (required in VMT_M 0C before EXPORT),
+        /// waits for the bottom-left "Loading..." indicator to finish,
+        /// then clicks EXPORT and waits for the "Export Video" dialog.
+        /// </summary>
+        private static void DismissAlreadySelectedWarningIfPresent(int procId, Action<string> log)
+        {
+            try
+            {
+                var candidates = new List<AutomationElement>(GetTopWindows(procId));
+                var ownedWarn = FindWindowByTitle(procId, "Warning");
+                if (ownedWarn != null) candidates.Add(ownedWarn);
+
+                foreach (var w in candidates)
+                {
+                    if (SafeName(w).IndexOf("Warning", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string body = CollectAllText(w);
+                    if (body.IndexOf("already selected", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        body.IndexOf("more displays", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        var accBtn = FindElementByAutomationId(w, "btnAccept")
+                                     ?? FindElementByExactName(w, ControlType.Button, "Accept")
+                                     ?? FindElementByExactName(w, ControlType.Button, "OK");
+                        if (accBtn != null && IsEnabledSafe(accBtn))
+                        {
+                            log("    Camera already selected warning — clicking Accept...");
+                            ClickElementReliable(accBtn, w);
+                            Thread.Sleep(250);
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static string FindCameraNameInCenterDisplay(AutomationElement mainWin, LoadedVmtCamera target)
+        {
+            try
+            {
+                var mainRect = mainWin.Current.BoundingRectangle;
+                double minCenterX = mainRect.IsEmpty ? 280.0 : (mainRect.Left + mainRect.Width * 0.28);
+                foreach (var t in FindDescendantsByType(mainWin, ControlType.Text))
+                {
+                    if (!IsVisibleSafe(t)) continue;
+                    var r = t.Current.BoundingRectangle;
+                    if (r.Left < minCenterX) continue;
+                    string text = SafeName(t).Trim();
+                    if (string.IsNullOrWhiteSpace(text)) continue;
+                    if (MatchesLoadedCameraText(text, target, !string.IsNullOrWhiteSpace(target.Coach)) ||
+                        MatchesLoadedCameraText(text, target, false))
+                    {
+                        return text;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// Selects a camera node and opens the "Export Video" dialog.
+        /// Version 0C: clicks Play, waits for bottom-left "Loading..." to finish, then clicks EXPORT.
+        /// Version 0E: double-clicks camera (clicks Accept on "already selected" warning if shown), verifies center label, then clicks EXPORT.
+        /// </summary>
+        private static AutomationElement OpenExportDialogForCamera(
+            int procId,
+            AutomationElement mainWin,
+            AutomationElement camNode,
+            LoadedVmtCamera targetInfo,
+            bool isVersion0C,
+            Action<string> log,
+            CancellationToken ct,
+            out string error)
+        {
+            error = "";
+            try
+            {
+                object scrollObj;
+                if (camNode.TryGetCurrentPattern(ScrollItemPattern.Pattern, out scrollObj))
+                    ((ScrollItemPattern)scrollObj).ScrollIntoView();
+            }
+            catch { }
+
+            // Ensure any previous camera's Export Video / FILES EXPORT session is closed before selecting the next camera
+            CloseLeftoverExportDialogs(procId, mainWin, log, ct);
+            FocusWindow(mainWin);
+
+            AutomationElement playBtn = null;
+            if (isVersion0C)
+            {
+                SelectOrClick(camNode);
+                MouseClickCenter(camNode, mainWin);
+                Thread.Sleep(450);
+
+                // Version 0C requires clicking Play (btnPlayVideo) first and waiting for "Loading..." to finish before EXPORT
+                playBtn = FindPlayButton(mainWin);
+                if (playBtn != null)
+                {
+                    var playWait = DateTime.UtcNow.AddSeconds(3);
+                    while (DateTime.UtcNow < playWait && !IsEnabledSafe(playBtn) && !ct.IsCancellationRequested)
+                        Thread.Sleep(200);
+
+                    if (IsEnabledSafe(playBtn))
+                    {
+                        log("    Clicking Play (" + DescribeElement(playBtn) + ") before EXPORT...");
+                        ClickElementReliable(playBtn, mainWin);
+                        WaitForPlayerLoaded(procId, mainWin, log, ct);
+                    }
+                    else
+                    {
+                        log("    Play button found (" + DescribeElement(playBtn) + ") but disabled (playback may already be active).");
+                        WaitForPlayerLoaded(procId, mainWin, log, ct);
+                    }
+                }
+                else
+                {
+                    log("    [WARN] Play button (btnPlayVideo) not found — attempting EXPORT directly.");
+                }
+            }
+            else
+            {
+                // Version 0E: select + double-click camera label in tree -> handle "already selected" warning -> verify camera name in center display
+                string centerLabel = null;
+                for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
+                {
+                    FocusWindow(mainWin);
+                    Thread.Sleep(200);
+
+                    var liveNode = attempt == 0
+                        ? camNode
+                        : (FindMatchingCameraLeaf(mainWin, targetInfo) ?? camNode);
+                    SelectOrClick(liveNode);
+                    Thread.Sleep(150);
+
+                    var clickTarget = GetTreeItemClickTarget(liveNode);
+                    log("    Double-clicking camera node: " + DescribeElement(clickTarget));
+                    MouseDoubleClickCenter(clickTarget, mainWin);
+                    if (attempt >= 1)
+                    {
+                        try { liveNode.SetFocus(); System.Windows.Forms.SendKeys.SendWait("{ENTER}"); } catch { }
+                    }
+                    Thread.Sleep(500);
+                    DismissAlreadySelectedWarningIfPresent(procId, log);
+
+                    var waitCenter = DateTime.UtcNow.AddSeconds(2.5);
+                    while (DateTime.UtcNow < waitCenter && !ct.IsCancellationRequested)
+                    {
+                        centerLabel = FindCameraNameInCenterDisplay(mainWin, targetInfo);
+                        if (!string.IsNullOrEmpty(centerLabel)) break;
+                        DismissAlreadySelectedWarningIfPresent(procId, log);
+                        Thread.Sleep(200);
+                    }
+                    if (!string.IsNullOrEmpty(centerLabel)) break;
+                }
+
+                if (string.IsNullOrEmpty(centerLabel))
+                {
+                    error = "Could not verify camera '" + (targetInfo != null ? targetInfo.DisplayLabel : "") + "' in the center display after double-clicking";
+                    return null;
+                }
+                log("    Verified camera selected in center display: " + centerLabel);
+            }
+
+            AutomationElement exportBtn = null;
+            var expWait = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < expWait && !ct.IsCancellationRequested)
+            {
+                exportBtn = FindExportButton(mainWin);
+                if (exportBtn != null && IsEnabledSafe(exportBtn) && (!isVersion0C || !IsPlayerLoading(procId, mainWin)))
+                    break;
+                Thread.Sleep(250);
+            }
+
+            if (exportBtn == null)
+            {
+                error = "Could not find 'EXPORT' button";
+                return null;
+            }
+
+            log("    Clicking EXPORT (" + DescribeElement(exportBtn) + ")...");
+            FocusWindow(mainWin);
+            ClickElementReliable(exportBtn, mainWin);
+
+            var expWin = WaitForWindow(procId, "Export Video", 8, ct);
+            if (expWin == null && !ct.IsCancellationRequested)
+            {
+                if (isVersion0C && playBtn != null && IsEnabledSafe(playBtn))
+                {
+                    ClickElementReliable(playBtn, mainWin);
+                    WaitForPlayerLoaded(procId, mainWin, log, ct);
+                }
+                FocusWindow(mainWin);
+                MouseClickCenter(exportBtn, mainWin);
+                expWin = WaitForWindow(procId, "Export Video", 5, ct);
+            }
+            if (expWin != null)
+            {
+                FocusWindow(expWin);
+                Thread.Sleep(250);
+            }
+
+            if (expWin == null)
+            {
+                error = isVersion0C
+                    ? "'Export Video' window did not open after Play + EXPORT"
+                    : "'Export Video' window did not open after EXPORT";
+            }
+
+            return expWin;
+        }
+
         private static List<AutomationElement> GetCameraLeafNodes(AutomationElement mainWin)
         {
             var leaves = new List<AutomationElement>();
             try
             {
+                // Expand collapsed coach parent nodes (e.g. BU4TC-235291) so all camera leaves become visible
+                var initialItems = FindDescendantsByType(mainWin, ControlType.TreeItem);
+                bool expandedAny = false;
+                foreach (var t in initialItems)
+                {
+                    string name = GetTreeItemLabel(t);
+                    if (string.IsNullOrEmpty(name)) continue;
+                    try
+                    {
+                        object ecObj;
+                        if (t.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out ecObj))
+                        {
+                            var ec = (ExpandCollapsePattern)ecObj;
+                            if (ec.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                            {
+                                ec.Expand();
+                                expandedAny = true;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                if (expandedAny)
+                    Thread.Sleep(300);
+
                 var items = FindDescendantsByType(mainWin, ControlType.TreeItem);
                 foreach (var t in items)
                 {
-                    string name = SafeName(t).Trim();
+                    string name = GetTreeItemLabel(t);
                     if (string.IsNullOrEmpty(name)) continue;
-                    // Coach parent nodes contain "-235" / "BU" with children; camera leaves have no TreeItem children
+                    // Coach parent nodes look like "BU4TC-235291"; camera leaves have no TreeItem children
                     var sub = t.FindAll(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem));
-                    if (sub.Count == 0)
+                    if (sub.Count == 0 && !Regex.IsMatch(name, @"^BU\d+.*-\d+$", RegexOptions.IgnoreCase))
                     {
                         leaves.Add(t);
                     }
@@ -1485,8 +3133,7 @@ namespace VbCctvDownloader
             while (DateTime.UtcNow < deadline)
             {
                 Thread.Sleep(600);
-                exportBtn = FindElementByExactName(mainWin, ControlType.Button, "EXPORT")
-                            ?? FindElementByNameContains(mainWin, ControlType.Button, "EXPORT", false);
+                exportBtn = FindExportButton(mainWin);
                 leaves = GetCameraLeafNodes(mainWin);
                 if (exportBtn != null && leaves.Count > 0) break;
             }
@@ -1494,17 +3141,19 @@ namespace VbCctvDownloader
             if (leaves.Count == 0)
                 return UiStepResult.Fail("Clicked 'Open', but no camera entries loaded in the left tree (check if raw folder has recordings).");
 
-            string names = string.Join(", ", leaves.Select(SafeName).Where(s => !string.IsNullOrEmpty(s)));
+            string names = string.Join(", ", leaves.Select(GetTreeItemLabel).Where(s => !string.IsNullOrEmpty(s)));
             return UiStepResult.Ok(string.Format("PASS: Loaded {0} camera(s): {1} | EXPORT button ready={2}",
                 leaves.Count, names, exportBtn != null));
         }
 
-        public static UiStepResult TestSelectCameraAndClickExport(Process proc, string coachGroup, string cameraFilter, Action<string> log)
+        public static UiStepResult TestSelectCameraAndClickExport(Process proc, string coachGroup, string cameraFilter, Action<string> log, AppSettings settings = null)
         {
             if (proc == null) return UiStepResult.Fail("VMT_M is not running.");
             if (!IsRunAsAdministrator()) return UiStepResult.Fail("Restart as Admin first.");
             var mainWin = FindMainWindow(proc.Id);
             if (mainWin == null) return UiStepResult.Fail("Main VMT_M window not found.");
+
+            bool isVersion0C = DetectIsVersion0C(proc, mainWin, settings, log, CancellationToken.None);
 
             var leaves = GetCameraLeafNodes(mainWin);
             if (leaves.Count == 0)
@@ -1513,33 +3162,20 @@ namespace VbCctvDownloader
             AutomationElement target = leaves[0];
             if (!CameraCatalog.IsAll(cameraFilter))
             {
-                var found = leaves.FirstOrDefault(l => CameraCatalog.MatchesAnyCamera(SafeName(l), cameraFilter));
+                var found = leaves.FirstOrDefault(l => CameraCatalog.MatchesAnyCamera(GetTreeItemLabel(l), cameraFilter));
                 if (found != null) target = found;
-                else log("[WARN] '" + cameraFilter + "' not found in leaf names; using first camera '" + SafeName(target) + "'.");
+                else log("[WARN] '" + cameraFilter + "' not found in leaf names; using first camera '" + GetTreeItemLabel(target) + "'.");
             }
 
-            log("Selecting camera node: " + DescribeElement(target));
-            SelectOrClick(target);
-            Thread.Sleep(500);
-
-            var exportBtn = FindElementByExactName(mainWin, ControlType.Button, "EXPORT")
-                            ?? FindElementByNameContains(mainWin, ControlType.Button, "EXPORT", false);
-            if (exportBtn == null)
-                return UiStepResult.Fail("Could not find 'EXPORT' button.");
-
-            log("Clicking 'EXPORT': " + DescribeElement(exportBtn));
-            ClickElementReliable(exportBtn, mainWin);
-
-            var expWin = WaitForWindow(proc.Id, "Export Video", 8, CancellationToken.None);
-            if (expWin == null)
-            {
-                MouseClickCenter(exportBtn, mainWin);
-                expWin = WaitForWindow(proc.Id, "Export Video", 5, CancellationToken.None);
-            }
+            string targetLabel = GetTreeItemLabel(target);
+            var targetCamInfo = new LoadedVmtCamera { Index = 0, Coach = GetTreeParentCoachLabel(target), Camera = targetLabel };
+            log("Selecting camera node '" + targetLabel + "'" + (isVersion0C ? " (Version 0C: Play -> Wait Loading -> EXPORT)" : " (Version 0E: Double-click -> Verify center -> EXPORT)"));
+            string openErr;
+            var expWin = OpenExportDialogForCamera(proc.Id, mainWin, target, targetCamInfo, isVersion0C, log, CancellationToken.None, out openErr);
 
             return expWin != null
-                ? UiStepResult.Ok("PASS: Selected '" + SafeName(target) + "' and opened 'Export Video' dialog.")
-                : UiStepResult.Fail("Clicked 'EXPORT', but 'Export Video' window did not appear.");
+                ? UiStepResult.Ok("PASS: Selected '" + targetLabel + "' and opened 'Export Video' dialog.")
+                : UiStepResult.Fail(openErr + ".");
         }
 
         private static AutomationElement TryOpenPlayerAndFindDownloadedItem(int procId, AutomationElement mainWin, AutomationElement playerMenu, Action<string> log)
@@ -1771,6 +3407,30 @@ namespace VbCctvDownloader
                 Thread.Sleep(60);
                 mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
                 Thread.Sleep(50);
+                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static bool MouseDoubleClickCenter(AutomationElement el, AutomationElement parentWindow)
+        {
+            try
+            {
+                if (parentWindow != null) FocusWindow(parentWindow);
+                Thread.Sleep(150);
+                var rect = el.Current.BoundingRectangle;
+                if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) return false;
+                int cx = (int)(rect.Left + rect.Width / 2.0);
+                int cy = (int)(rect.Top + rect.Height / 2.0);
+                SetCursorPos(cx, cy);
+                Thread.Sleep(60);
+                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                Thread.Sleep(35);
+                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                Thread.Sleep(50);
+                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                Thread.Sleep(35);
                 mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
                 return true;
             }
@@ -2165,9 +3825,38 @@ namespace VbCctvDownloader
         {
             try
             {
-                int hwnd = el.Current.NativeWindowHandle;
-                if (hwnd != 0) SetForegroundWindow(new IntPtr(hwnd));
-                else el.SetFocus();
+                int hwndInt = el.Current.NativeWindowHandle;
+                if (hwndInt == 0)
+                {
+                    el.SetFocus();
+                    return;
+                }
+
+                IntPtr targetHwnd = new IntPtr(hwndInt);
+                if (IsIconic(targetHwnd))
+                    ShowWindow(targetHwnd, SW_RESTORE);
+
+                IntPtr fgHwnd = GetForegroundWindow();
+                if (fgHwnd == targetHwnd)
+                    return;
+
+                uint dummy;
+                uint fgThread = fgHwnd != IntPtr.Zero ? GetWindowThreadProcessId(fgHwnd, out dummy) : 0;
+                uint curThread = GetCurrentThreadId();
+                bool attached = false;
+                try
+                {
+                    if (fgThread != 0 && fgThread != curThread)
+                        attached = AttachThreadInput(curThread, fgThread, true);
+
+                    BringWindowToTop(targetHwnd);
+                    SetForegroundWindow(targetHwnd);
+                }
+                finally
+                {
+                    if (attached)
+                        AttachThreadInput(curThread, fgThread, false);
+                }
             }
             catch { }
         }

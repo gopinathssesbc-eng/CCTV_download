@@ -47,6 +47,67 @@ namespace VbCctvDownloader
                 .ToList();
         }
 
+        /// <summary>
+        /// Scans a raw folder and groups detected files by camera with coach, channel, size, and time range stats.
+        /// </summary>
+        public static RawFolderAnalysis AnalyzeRawFolder(string sourceFolder, string outputRootFolder, DateTime? filterStart, DateTime? filterEnd)
+        {
+            var files = ScanRawFiles(sourceFolder, outputRootFolder, filterStart, filterEnd);
+            return AnalyzeFiles(sourceFolder, files);
+        }
+
+        public static RawFolderAnalysis AnalyzeFiles(string sourceFolder, List<RawVideoFile> files)
+        {
+            var analysis = new RawFolderAnalysis
+            {
+                FolderPath = sourceFolder ?? "",
+                Files = files ?? new List<RawVideoFile>()
+            };
+
+            if (analysis.Files.Count == 0)
+                return analysis;
+
+            analysis.TotalBytes = analysis.Files.Sum(f => f.SizeBytes);
+            var dated = analysis.Files.Where(f => f.Timestamp.HasValue).Select(f => f.Timestamp.Value).ToList();
+            if (dated.Count > 0)
+            {
+                analysis.OverallStart = dated.Min();
+                analysis.OverallEnd = dated.Max();
+            }
+
+            analysis.Cameras = analysis.Files
+                .GroupBy(f => !string.IsNullOrWhiteSpace(f.Location) ? f.Location : f.Camera, StringComparer.OrdinalIgnoreCase)
+                .Select(g =>
+                {
+                    var times = g.Where(x => x.Timestamp.HasValue).Select(x => x.Timestamp.Value).ToList();
+                    var coaches = g.Select(x => x.Coach)
+                        .Where(c => !string.IsNullOrWhiteSpace(c) && !string.Equals(c, "UNKNOWN", StringComparison.OrdinalIgnoreCase))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(c => c)
+                        .ToList();
+                    var channels = g.Select(x => x.Camera)
+                        .Where(c => !string.IsNullOrWhiteSpace(c) && !string.Equals(c, "cam00", StringComparison.OrdinalIgnoreCase))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(c => c)
+                        .ToList();
+
+                    return new DetectedCameraInfo
+                    {
+                        CameraCode = g.Key.ToUpperInvariant(),
+                        Coach = coaches.Count > 0 ? string.Join(", ", coaches) : "UNKNOWN",
+                        Channel = channels.Count > 0 ? string.Join(", ", channels) : "--",
+                        FileCount = g.Count(),
+                        TotalBytes = g.Sum(x => x.SizeBytes),
+                        StartTime = times.Count > 0 ? (DateTime?)times.Min() : null,
+                        EndTime = times.Count > 0 ? (DateTime?)times.Max() : null
+                    };
+                })
+                .OrderBy(c => c.CameraCode, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            return analysis;
+        }
+
         public static bool IsFileLocked(string path)
         {
             try

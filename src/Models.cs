@@ -382,6 +382,7 @@ namespace VbCctvDownloader
         public string TargetBu { get; set; }      // "BU1", "BU2", "BU5", "BU6"
         public string TargetCoachType { get; set; } // "DTC", "NDTC", "TC"
         public string SelectedCamera { get; set; } // "ALL (All Cameras)", "DWC01", ..., "RPFCAM"
+        public string VmtVersionMode { get; set; } // "Auto", "0C", or "Standard"
         public int ActionDelayMs { get; set; }
         public int LoginTimeoutSeconds { get; set; }
 
@@ -395,8 +396,8 @@ namespace VbCctvDownloader
             Mp4ExportFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "VB_CCTV_Downloads", "MP4_Exports");
             AutoExportViaVmt = false;
             Username = "admin";
-            Password = "";
-            RememberCredentials = false;
+            Password = "admin";
+            RememberCredentials = true;
             AutoConvertMp4 = true;
             KeepRawAfterConvert = true;
             WatchTempFolderDuringBatch = false;
@@ -406,6 +407,7 @@ namespace VbCctvDownloader
             TargetBu = "BU1";
             TargetCoachType = "DTC";
             SelectedCamera = "ALL (All Cameras)";
+            VmtVersionMode = "0C";
             ActionDelayMs = 400;
             LoginTimeoutSeconds = 30;
         }
@@ -442,8 +444,8 @@ namespace VbCctvDownloader
             LoginWindowTitleContains = "Login";
             UsernameBox = new ControlSelector
             {
-                AutomationIds = new[] { "txtUser", "txtUsername", "tbUser", "UserName", "Username" },
-                NameContains = new[] { "user", "login" },
+                AutomationIds = new[] { "tbName", "txtUser", "txtUsername", "tbUser", "UserName", "Username" },
+                NameContains = new[] { "name", "user", "login" },
                 ControlType = "Edit"
             };
             PasswordBox = new ControlSelector
@@ -498,12 +500,14 @@ namespace VbCctvDownloader
 
         public string SizeDisplay
         {
-            get
-            {
-                double mb = SizeBytes / (1024.0 * 1024.0);
-                if (mb >= 1024.0) return string.Format("{0:0.00} GB", mb / 1024.0);
-                return string.Format("{0:0.0} MB", mb);
-            }
+            get { return FormatSize(SizeBytes); }
+        }
+
+        public static string FormatSize(long bytes)
+        {
+            double mb = bytes / (1024.0 * 1024.0);
+            if (mb >= 1024.0) return string.Format("{0:0.00} GB", mb / 1024.0);
+            return string.Format("{0:0.0} MB", mb);
         }
 
         public string DateDisplay
@@ -521,6 +525,10 @@ namespace VbCctvDownloader
         // GWC02-BU1MC1-235363-cam19-20261027-1000-1793075400alarm00000000_0
         private static readonly Regex FilePattern = new Regex(
             @"^(?<loc>[^-]+)-(?<coach>[^-]+)-(?<num>\d+)-cam(?<cam>\d+)-(?<date>\d{8})-(?<time>\d{4})",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex FolderPattern = new Regex(
+            @"^(?<loc>[^-]+)-(?<coach>[^-]+)-(?<num>\d+)-cam(?<cam>\d+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static RawVideoFile Parse(string fullPath, string outputRootFolder)
@@ -564,7 +572,21 @@ namespace VbCctvDownloader
             }
             else
             {
-                // Fallback from parent folder name if timestamp missing
+                // Fallback from parent folder name if filename omits camera/coach prefix
+                string parentName = fi.Directory != null ? fi.Directory.Name : "";
+                var fm = FolderPattern.Match(parentName);
+                if (fm.Success)
+                {
+                    item.Location = fm.Groups["loc"].Value.ToUpperInvariant();
+                    item.Coach = fm.Groups["coach"].Value.ToUpperInvariant();
+                    item.CoachNumber = fm.Groups["num"].Value;
+                    int camNum;
+                    if (int.TryParse(fm.Groups["cam"].Value, out camNum))
+                    {
+                        item.CameraNumber = camNum;
+                        item.Camera = "cam" + camNum.ToString("D2");
+                    }
+                }
                 if (fi.Exists)
                     item.Timestamp = fi.LastWriteTime;
             }
@@ -580,6 +602,51 @@ namespace VbCctvDownloader
                 item.Status = "MP4 Exists";
 
             return item;
+        }
+    }
+
+    public class DetectedCameraInfo
+    {
+        public string CameraCode { get; set; }
+        public string Coach { get; set; }
+        public string Channel { get; set; }
+        public int FileCount { get; set; }
+        public long TotalBytes { get; set; }
+        public DateTime? StartTime { get; set; }
+        public DateTime? EndTime { get; set; }
+
+        public string SizeDisplay
+        {
+            get { return RawVideoFile.FormatSize(TotalBytes); }
+        }
+
+        public string TimeRangeDisplay
+        {
+            get
+            {
+                if (!StartTime.HasValue) return "Unknown";
+                if (!EndTime.HasValue || EndTime.Value == StartTime.Value)
+                    return StartTime.Value.ToString("dd-MM-yyyy HH:mm");
+                if (StartTime.Value.Date == EndTime.Value.Date)
+                    return string.Format("{0:dd-MM-yyyy HH:mm} - {1:HH:mm}", StartTime.Value, EndTime.Value);
+                return string.Format("{0:dd-MM-yyyy HH:mm} - {1:dd-MM-yyyy HH:mm}", StartTime.Value, EndTime.Value);
+            }
+        }
+    }
+
+    public class RawFolderAnalysis
+    {
+        public string FolderPath { get; set; }
+        public List<RawVideoFile> Files { get; set; }
+        public List<DetectedCameraInfo> Cameras { get; set; }
+        public long TotalBytes { get; set; }
+        public DateTime? OverallStart { get; set; }
+        public DateTime? OverallEnd { get; set; }
+
+        public RawFolderAnalysis()
+        {
+            Files = new List<RawVideoFile>();
+            Cameras = new List<DetectedCameraInfo>();
         }
     }
 
@@ -609,6 +676,24 @@ namespace VbCctvDownloader
         }
     }
 
+    public class ExportQueueRow
+    {
+        public bool Enabled { get; set; }
+        public string RawFolder { get; set; }
+        public string ExportFolder { get; set; }
+        public string CamerasCsv { get; set; }
+        public string Status { get; set; }
+
+        public ExportQueueRow()
+        {
+            Enabled = true;
+            RawFolder = "";
+            ExportFolder = "";
+            CamerasCsv = "ALL (All Cameras)";
+            Status = "Ready";
+        }
+    }
+
     public static class Storage
     {
         public static string AppDir
@@ -619,6 +704,7 @@ namespace VbCctvDownloader
         public static string SettingsPath { get { return Path.Combine(AppDir, "settings.json"); } }
         public static string ProfilesPath { get { return Path.Combine(AppDir, "profiles.json"); } }
         public static string QueuePath { get { return Path.Combine(AppDir, "download_queue.json"); } }
+        public static string ExportQueuePath { get { return Path.Combine(AppDir, "export_queue.json"); } }
         public static string AutomationMapPath { get { return Path.Combine(AppDir, "automation_map.json"); } }
         public static string LogPath { get { return Path.Combine(AppDir, "vb_cctv_downloader.log"); } }
         public static string UiDumpPath { get { return Path.Combine(AppDir, "vmt_ui_dump.txt"); } }
@@ -707,6 +793,25 @@ namespace VbCctvDownloader
         public static void SaveQueue(List<DownloadQueueRow> rows)
         {
             SaveJson(QueuePath, rows ?? new List<DownloadQueueRow>());
+        }
+
+        public static List<ExportQueueRow> LoadExportQueue()
+        {
+            var list = LoadJson(ExportQueuePath, () => new List<ExportQueueRow>());
+            if (list == null) list = new List<ExportQueueRow>();
+            foreach (var r in list)
+            {
+                if (r.RawFolder == null) r.RawFolder = "";
+                if (r.ExportFolder == null) r.ExportFolder = "";
+                if (string.IsNullOrWhiteSpace(r.CamerasCsv)) r.CamerasCsv = "ALL (All Cameras)";
+                if (string.IsNullOrWhiteSpace(r.Status)) r.Status = "Ready";
+            }
+            return list;
+        }
+
+        public static void SaveExportQueue(List<ExportQueueRow> rows)
+        {
+            SaveJson(ExportQueuePath, rows ?? new List<ExportQueueRow>());
         }
 
         public static AppSettings LoadSettings()

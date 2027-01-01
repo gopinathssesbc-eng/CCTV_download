@@ -16,6 +16,7 @@ namespace VbCctvDownloader
     {
         private AppSettings _settings;
         private List<DownloadQueueRow> _queue;
+        private List<ExportQueueRow> _exportQueue;
         private AutomationMap _automationMap;
 
         private CancellationTokenSource _batchCts;
@@ -28,6 +29,7 @@ namespace VbCctvDownloader
         // Header / Elevation
         private Panel _pnlAdminBanner;
         private Label _lblStatusBadge;
+        private ComboBox _cmbVmtVersion;
 
         // Tab 1: 1. Download (Simple manual IP Queue table)
         private TextBox _txtRawDir, _txtVmtPath, _txtUsername, _txtPassword;
@@ -41,16 +43,13 @@ namespace VbCctvDownloader
         private RichTextBox _rtbLog;
         private string _currentGuidedIp = "";
 
-        // Tab 2: 2. Export to MP4 (Office)
-        private TextBox _txtScanSource, _txtConvertDest, _txtExpCameras;
-        private string _expCamerasSelection = "ALL (All Cameras)";
-        private CheckBox _chkFilterByDate, _chkConvKeepRaw;
-        private DateTimePicker _dtpConvStart, _dtpConvEnd;
-        private DataGridView _dgvFiles;
-        private Button _btnScanFiles, _btnRunConvert, _btnExportVmt, _btnStopConvert;
-        private ProgressBar _pbConvert;
-        private Label _lblConvertSummary;
-        private List<RawVideoFile> _scannedFiles = new List<RawVideoFile>();
+        // Tab 2: 2. Export to MP4 (Office) — Multi-Row Export Queue
+        private DataGridView _dgvExportQueue;
+        private Button _btnAddExportRow, _btnDelExportRow, _btnClearExportRows;
+        private Button _btnRunExportQueue, _btnStopExport;
+        private ProgressBar _pbExport;
+        private Label _lblExportSummary;
+        private RichTextBox _rtbExportLog;
 
         // Tab 3: 3. Test Actions
         private RichTextBox _rtbTestLog;
@@ -67,13 +66,24 @@ namespace VbCctvDownloader
         {
             _settings = Storage.LoadSettings();
             _queue = Storage.LoadQueue();
+            _exportQueue = Storage.LoadExportQueue();
             _automationMap = Storage.LoadAutomationMap();
 
-            if (!string.IsNullOrWhiteSpace(_settings.SelectedCamera))
-                _expCamerasSelection = _settings.SelectedCamera;
+            if (_exportQueue.Count == 0 && !string.IsNullOrWhiteSpace(_settings.RawSourceFolder))
+            {
+                _exportQueue.Add(new ExportQueueRow
+                {
+                    Enabled = true,
+                    RawFolder = _settings.RawSourceFolder,
+                    ExportFolder = _settings.Mp4ExportFolder,
+                    CamerasCsv = string.IsNullOrWhiteSpace(_settings.SelectedCamera) ? "ALL (All Cameras)" : _settings.SelectedCamera,
+                    Status = "Ready"
+                });
+            }
 
             InitializeUi();
             LoadQueueIntoGrid();
+            LoadExportQueueIntoGrid();
             RefreshEnvironmentInfo();
             Log("Ready. Click '+ Add New Row', enter IP, tick cameras, pick 24-hour From/To and Date, then click 'Download'.");
         }
@@ -105,6 +115,34 @@ namespace VbCctvDownloader
                 Location = new Point(18, 33),
                 AutoSize = true
             });
+            var lblVer = new Label
+            {
+                Text = "VMT Version:",
+                ForeColor = Color.FromArgb(220, 232, 248),
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                AutoSize = true,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Location = new Point(pnlHeader.Width - 310, 19)
+            };
+            _cmbVmtVersion = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Size = new Size(66, 24),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Location = new Point(pnlHeader.Width - 224, 16)
+            };
+            _cmbVmtVersion.Items.AddRange(new object[] { "0C", "0E" });
+            string savedVer = (_settings.VmtVersionMode ?? "0C").Trim().ToUpperInvariant();
+            _cmbVmtVersion.SelectedItem = (savedVer == "0E" || savedVer == "OE") ? "0E" : "0C";
+            _cmbVmtVersion.SelectedIndexChanged += (s, e) =>
+            {
+                if (_cmbVmtVersion.SelectedItem == null) return;
+                _settings.VmtVersionMode = _cmbVmtVersion.SelectedItem.ToString();
+                Storage.SaveJson(Storage.SettingsPath, _settings);
+                Log("VMT_M version selected: " + _settings.VmtVersionMode);
+            };
+
             _lblStatusBadge = new Label
             {
                 Text = VmtAutomation.IsRunAsAdministrator() ? "ELEVATED (ADMIN)" : "STANDARD MODE",
@@ -116,8 +154,15 @@ namespace VbCctvDownloader
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
                 Location = new Point(pnlHeader.Width - 150, 16)
             };
+            pnlHeader.Controls.Add(lblVer);
+            pnlHeader.Controls.Add(_cmbVmtVersion);
             pnlHeader.Controls.Add(_lblStatusBadge);
-            pnlHeader.Resize += (s, e) => _lblStatusBadge.Left = pnlHeader.Width - _lblStatusBadge.Width - 16;
+            pnlHeader.Resize += (s, e) =>
+            {
+                _lblStatusBadge.Left = pnlHeader.Width - _lblStatusBadge.Width - 16;
+                _cmbVmtVersion.Left = _lblStatusBadge.Left - _cmbVmtVersion.Width - 14;
+                lblVer.Left = _cmbVmtVersion.Left - lblVer.Width - 6;
+            };
 
             // Admin banner
             _pnlAdminBanner = new Panel
@@ -193,7 +238,7 @@ namespace VbCctvDownloader
             pnlTop.Controls.Add(new Label { Text = "Raw Folder:", AutoSize = true, Margin = new Padding(2, 6, 2, 0), Font = new Font("Segoe UI", 9f, FontStyle.Bold) });
             _txtRawDir = new TextBox { Width = 280, Text = _settings.OutputRootFolder, Margin = new Padding(2, 2, 2, 0) };
             var btnBrowseRaw = new Button { Text = "...", Width = 32, Height = 24, Margin = new Padding(0, 1, 12, 0) };
-            btnBrowseRaw.Click += (s, e) => { BrowseFolder(_txtRawDir); _txtScanSource.Text = _txtRawDir.Text; };
+            btnBrowseRaw.Click += (s, e) => { BrowseFolder(_txtRawDir); };
 
             pnlTop.Controls.Add(new Label { Text = "VMT:", AutoSize = true, Margin = new Padding(2, 6, 2, 0) });
             _txtVmtPath = new TextBox { Width = 135, Text = _settings.VmtExePath, Margin = new Padding(0, 2, 10, 0) };
@@ -336,10 +381,7 @@ namespace VbCctvDownloader
                 Log("Stop requested...");
             };
 
-            var btnOpenRaw = new Button { Text = "Open Raw Folder", Location = new Point(310, 4), Size = new Size(132, 34) };
-            btnOpenRaw.Click += (s, e) => OpenFolder(_txtRawDir.Text);
-
-            _pbBatch = new ProgressBar { Location = new Point(452, 10), Size = new Size(680, 22), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            _pbBatch = new ProgressBar { Location = new Point(312, 10), Size = new Size(820, 22), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
 
             _pnlGuidedBar = new Panel
             {
@@ -366,22 +408,22 @@ namespace VbCctvDownloader
                 _lblGuidedText.Width = Math.Max(150, _btnGuidedCopyIp.Left - 18);
             };
 
-            pnlRun.Controls.AddRange(new Control[] { _btnDownloadQueue, _btnStopBatch, btnOpenRaw, _pbBatch, _pnlGuidedBar });
+            pnlRun.Controls.AddRange(new Control[] { _btnDownloadQueue, _btnStopBatch, _pbBatch, _pnlGuidedBar });
             pnlRun.Resize += (s, e) =>
             {
                 _pbBatch.Width = Math.Max(140, pnlRun.ClientSize.Width - _pbBatch.Left - 4);
                 _pnlGuidedBar.Width = pnlRun.ClientSize.Width - 6;
             };
 
-            // Row 3: Activity Log
-            var grpLog = new GroupBox { Text = "Download Activity Log", Dock = DockStyle.Fill };
+            // Row 3: Terminal Output
+            var grpLog = new GroupBox { Text = "Terminal (Live Updates)", Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9f, FontStyle.Bold), ForeColor = Color.FromArgb(22, 54, 99) };
             _rtbLog = new RichTextBox
             {
                 Dock = DockStyle.Fill,
                 ReadOnly = true,
-                BackColor = Color.FromArgb(18, 24, 34),
+                BackColor = Color.FromArgb(14, 18, 24),
                 ForeColor = Color.FromArgb(220, 232, 245),
-                Font = new Font("Consolas", 9f),
+                Font = new Font("Consolas", 9.25f),
                 BorderStyle = BorderStyle.None
             };
             grpLog.Controls.Add(_rtbLog);
@@ -394,122 +436,149 @@ namespace VbCctvDownloader
         }
 
         // =========================================================================
-        // TAB 2: 2. Export to MP4 (Office - Works Offline!)
+        // TAB 2: 2. Export to MP4 (Office - Multi-Row Export Queue)
         // =========================================================================
         private void BuildExportTab(TabPage page)
         {
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(10) };
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 134));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 60));   // Export Queue Table
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));   // Run Checked / Stop / Progress / Summary
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 40));   // Export Activity Log
 
-            var grpTop = new GroupBox
+            var grpTable = new GroupBox
             {
-                Text = "Offline MP4 Export (No NVR Connection Needed — Run Sitting in Office)",
+                Text = "Export Queue — Add rows, select Raw Folder & Export Location, review/pick detected cameras, and click Run",
                 Dock = DockStyle.Fill,
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(20, 100, 60)
             };
+
+            var pnlToolbar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 38, Padding = new Padding(4, 4, 4, 2) };
             var nf = new Font("Segoe UI", 9f, FontStyle.Regular);
 
-            _txtScanSource = new TextBox { Location = new Point(126, 24), Width = 420, Text = _settings.RawSourceFolder, Font = nf };
-            var btnSrc = new Button { Text = "Browse...", Location = new Point(552, 23), Size = new Size(76, 25), Font = nf };
-            btnSrc.Click += (s, e) => BrowseFolder(_txtScanSource);
-
-            _txtConvertDest = new TextBox { Location = new Point(126, 54), Width = 420, Text = _settings.Mp4ExportFolder, Font = nf };
-            var btnDst = new Button { Text = "Browse...", Location = new Point(552, 53), Size = new Size(76, 25), Font = nf };
-            btnDst.Click += (s, e) => BrowseFolder(_txtConvertDest);
-
-            var lblExpCam = new Label { Text = "Cameras:", Location = new Point(646, 27), AutoSize = true, Font = nf, ForeColor = Color.Black };
-            _txtExpCameras = new TextBox { Location = new Point(712, 23), Width = 290, ReadOnly = true, BackColor = Color.White, Font = nf, Text = _expCamerasSelection, Cursor = Cursors.Hand };
-            var btnPickExpCams = new Button { Text = "Pick...", Location = new Point(1008, 22), Size = new Size(68, 25), Font = nf, BackColor = Color.FromArgb(224, 238, 255) };
-            Action pickExpCams = () =>
+            _btnAddExportRow = new Button
             {
-                string picked = ShowMultiCameraPicker("Select Cameras to Export", _expCamerasSelection);
-                if (picked != null) { _expCamerasSelection = picked; _txtExpCameras.Text = picked; }
+                Text = "+ Add New Row",
+                Size = new Size(124, 28),
+                BackColor = Color.FromArgb(25, 135, 84),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold)
             };
-            _txtExpCameras.Click += (s, e) => pickExpCams();
-            btnPickExpCams.Click += (s, e) => pickExpCams();
+            _btnAddExportRow.Click += (s, e) => AddNewExportRow();
 
-            _chkFilterByDate = new CheckBox { Text = "Date/Time range:", Location = new Point(646, 56), AutoSize = true, Font = nf, ForeColor = Color.Black };
-            _dtpConvStart = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "dd-MM-yyyy HH:mm", Location = new Point(772, 53), Width = 140, Value = DateTime.Today, Enabled = false, Font = nf };
-            _dtpConvEnd = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "dd-MM-yyyy HH:mm", Location = new Point(936, 53), Width = 140, Value = DateTime.Today.AddHours(23).AddMinutes(59), Enabled = false, Font = nf };
-            _chkFilterByDate.CheckedChanged += (s, e) => { _dtpConvStart.Enabled = _chkFilterByDate.Checked; _dtpConvEnd.Enabled = _chkFilterByDate.Checked; };
+            _btnDelExportRow = new Button { Text = "Delete Selected Row", Size = new Size(138, 28), Font = nf };
+            _btnDelExportRow.Click += (s, e) => DeleteSelectedExportRow();
 
-            _chkConvKeepRaw = new CheckBox { Text = "Keep original raw files after conversion", Location = new Point(126, 88), AutoSize = true, Checked = _settings.KeepRawAfterConvert, Font = nf, ForeColor = Color.Black };
-            _btnScanFiles = new Button { Text = "Scan Raw Files", Location = new Point(12, 84), Size = new Size(106, 28), BackColor = Color.FromArgb(230, 240, 252), Font = nf };
-            _btnScanFiles.Click += (s, e) => ScanFiles();
-            _lblConvertSummary = new Label { Text = "For encrypted downloads (e.g. F:\\...), click green 'Export Raw Folder via VMT_M -> MP4'.", Location = new Point(400, 90), AutoSize = true, ForeColor = Color.FromArgb(55, 65, 81), Font = nf };
-
-            grpTop.Controls.AddRange(new Control[]
+            _btnClearExportRows = new Button { Text = "Clear All", Size = new Size(78, 28), Font = nf };
+            _btnClearExportRows.Click += (s, e) =>
             {
-                new Label { Text = "Raw File Folder:", Location = new Point(12, 27), AutoSize = true, Font = nf, ForeColor = Color.Black }, _txtScanSource, btnSrc,
-                new Label { Text = "Export MP4 Folder:", Location = new Point(12, 57), AutoSize = true, Font = nf, ForeColor = Color.Black }, _txtConvertDest, btnDst,
-                lblExpCam, _txtExpCameras, btnPickExpCams, _chkFilterByDate, _dtpConvStart, new Label { Text = "to", Location = new Point(916, 56), AutoSize = true, Font = nf, ForeColor = Color.Black }, _dtpConvEnd,
-                _btnScanFiles, _chkConvKeepRaw, _lblConvertSummary
-            });
+                if (_exportQueue.Count == 0) return;
+                if (MessageBox.Show("Clear all rows in the Export Queue?", "Clear All", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    _exportQueue.Clear();
+                    _dgvExportQueue.Rows.Clear();
+                    Storage.SaveExportQueue(_exportQueue);
+                }
+            };
 
-            _dgvFiles = new DataGridView
+            var btnOpenOut = new Button { Text = "Open Export Folder", Size = new Size(138, 28), BackColor = Color.FromArgb(230, 240, 252), Font = nf };
+            btnOpenOut.Click += (s, e) =>
+            {
+                var row = GetActiveExportRow();
+                string dst = row != null && !string.IsNullOrWhiteSpace(row.ExportFolder) ? row.ExportFolder : _settings.Mp4ExportFolder;
+                OpenFolder(dst);
+            };
+
+            pnlToolbar.Controls.AddRange(new Control[] { _btnAddExportRow, _btnDelExportRow, _btnClearExportRows, btnOpenOut });
+
+            _dgvExportQueue = new DataGridView
             {
                 Dock = DockStyle.Fill,
                 AllowUserToAddRows = false,
                 AllowUserToDeleteRows = false,
                 RowHeadersVisible = false,
-                ReadOnly = true,
                 BackgroundColor = Color.White,
                 BorderStyle = BorderStyle.FixedSingle,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-                SelectionMode = DataGridViewSelectionMode.FullRowSelect
-            };
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "Coach", HeaderText = "Coach", FillWeight = 78 });
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "Camera", HeaderText = "Camera", FillWeight = 58 });
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "Date", HeaderText = "Date", FillWeight = 72 });
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "Time", HeaderText = "Time", FillWeight = 50 });
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "Size", HeaderText = "Size", FillWeight = 62 });
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "FileName", HeaderText = "Raw Filename", FillWeight = 240 });
-            _dgvFiles.Columns.Add(new DataGridViewTextBoxColumn { Name = "Status", HeaderText = "Status", FillWeight = 150 });
-            _dgvFiles.CellToolTipTextNeeded += (s, e) =>
-            {
-                if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && _dgvFiles.Rows[e.RowIndex].Cells[e.ColumnIndex].Value != null)
-                    e.ToolTipText = _dgvFiles.Rows[e.RowIndex].Cells[e.ColumnIndex].Value.ToString();
+                Font = new Font("Segoe UI", 9.5f),
+                RowTemplate = { Height = 30 }
             };
 
-            var pnlRun = new Panel { Dock = DockStyle.Fill };
-            _btnExportVmt = new Button
+            _dgvExportQueue.Columns.Add(new DataGridViewTextBoxColumn { Name = "RawFolder", HeaderText = "Raw File Folder", FillWeight = 165 });
+            _dgvExportQueue.Columns.Add(new DataGridViewButtonColumn { Name = "BrowseRaw", HeaderText = "", Text = "...", UseColumnTextForButtonValue = true, FillWeight = 32 });
+            _dgvExportQueue.Columns.Add(new DataGridViewTextBoxColumn { Name = "ExportFolder", HeaderText = "Export Location", FillWeight = 160 });
+            _dgvExportQueue.Columns.Add(new DataGridViewButtonColumn { Name = "BrowseExport", HeaderText = "", Text = "...", UseColumnTextForButtonValue = true, FillWeight = 32 });
+            _dgvExportQueue.Columns.Add(new DataGridViewTextBoxColumn { Name = "Cameras", HeaderText = "Cameras (Auto-Read from Folder)", ReadOnly = true, FillWeight = 190 });
+            _dgvExportQueue.Columns.Add(new DataGridViewButtonColumn { Name = "PickCams", HeaderText = "Pick", Text = "Pick...", UseColumnTextForButtonValue = true, FillWeight = 56 });
+            _dgvExportQueue.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Enabled", HeaderText = "Include", FillWeight = 46 });
+            _dgvExportQueue.Columns.Add(new DataGridViewButtonColumn { Name = "RunRow", HeaderText = "Run", Text = "Run", UseColumnTextForButtonValue = true, FillWeight = 52 });
+            _dgvExportQueue.Columns.Add(new DataGridViewTextBoxColumn { Name = "Status", HeaderText = "Status", ReadOnly = true, FillWeight = 140 });
+
+            _dgvExportQueue.CellContentClick += DgvExportQueue_CellContentClick;
+            _dgvExportQueue.CellEndEdit += DgvExportQueue_CellEndEdit;
+            _dgvExportQueue.CurrentCellDirtyStateChanged += (s, e) =>
             {
-                Text = "Export Raw Folder via VMT_M -> MP4",
-                Location = new Point(2, 8),
-                Size = new Size(256, 34),
+                if (_dgvExportQueue.IsCurrentCellDirty && _dgvExportQueue.CurrentCell is DataGridViewCheckBoxCell)
+                    _dgvExportQueue.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            _dgvExportQueue.DataError += (s, e) => { e.ThrowException = false; };
+            _dgvExportQueue.CellToolTipTextNeeded += (s, e) =>
+            {
+                if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && _dgvExportQueue.Rows[e.RowIndex].Cells[e.ColumnIndex].Value != null)
+                    e.ToolTipText = _dgvExportQueue.Rows[e.RowIndex].Cells[e.ColumnIndex].Value.ToString();
+            };
+
+            grpTable.Controls.Add(_dgvExportQueue);
+            grpTable.Controls.Add(pnlToolbar);
+
+            var pnlRun = new Panel { Dock = DockStyle.Fill };
+            _btnRunExportQueue = new Button
+            {
+                Text = "Run Export (All Included Rows)",
+                Location = new Point(2, 6),
+                Size = new Size(236, 34),
                 BackColor = Color.FromArgb(25, 135, 84),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
             };
-            _btnExportVmt.Click += async (s, e) => await RunExportViaVmtAsync();
+            _btnRunExportQueue.Click += async (s, e) => await RunCheckedExportRowsAsync();
 
-            _btnRunConvert = new Button
+            _btnStopExport = new Button { Text = "Stop", Location = new Point(246, 6), Size = new Size(76, 34), Enabled = false };
+            _btnStopExport.Click += (s, e) => { if (_convertCts != null) _convertCts.Cancel(); Log("Export stop requested..."); };
+
+            _pbExport = new ProgressBar { Location = new Point(332, 12), Size = new Size(280, 22) };
+            _lblExportSummary = new Label
             {
-                Text = "Convert Temp_Data (ffmpeg)",
-                Location = new Point(266, 8),
-                Size = new Size(196, 34),
-                BackColor = Color.FromArgb(24, 90, 175),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+                Text = "Click '+ Add New Row' or click 'Run' on any row (VMT_M opens automatically if not running).",
+                Location = new Point(622, 14),
+                Size = new Size(510, 20),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                AutoEllipsis = true,
+                ForeColor = Color.FromArgb(55, 65, 81),
+                Font = nf
             };
-            _btnRunConvert.Click += async (s, e) => await RunConvertAsync();
 
-            _btnStopConvert = new Button { Text = "Stop", Location = new Point(470, 8), Size = new Size(68, 34), Enabled = false };
-            _btnStopConvert.Click += (s, e) => { if (_convertCts != null) _convertCts.Cancel(); };
-            var btnOpenOut = new Button { Text = "Open MP4 Folder", Location = new Point(546, 8), Size = new Size(124, 34) };
-            btnOpenOut.Click += (s, e) => OpenFolder(_txtConvertDest.Text);
-            _pbConvert = new ProgressBar { Location = new Point(680, 14), Size = new Size(454, 22), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-            pnlRun.Controls.AddRange(new Control[] { _btnExportVmt, _btnRunConvert, _btnStopConvert, btnOpenOut, _pbConvert });
-            pnlRun.Resize += (s, e) => _pbConvert.Width = Math.Max(140, pnlRun.ClientSize.Width - _pbConvert.Left - 4);
+            pnlRun.Controls.AddRange(new Control[] { _btnRunExportQueue, _btnStopExport, _pbExport, _lblExportSummary });
+            pnlRun.Resize += (s, e) => _lblExportSummary.Width = Math.Max(160, pnlRun.ClientSize.Width - _lblExportSummary.Left - 4);
 
-            layout.Controls.Add(grpTop, 0, 0);
-            layout.Controls.Add(_dgvFiles, 0, 1);
-            layout.Controls.Add(pnlRun, 0, 2);
+            var grpExportLog = new GroupBox { Text = "Export Activity Log", Dock = DockStyle.Fill };
+            _rtbExportLog = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BackColor = Color.FromArgb(18, 24, 34),
+                ForeColor = Color.FromArgb(220, 232, 245),
+                Font = new Font("Consolas", 9f),
+                BorderStyle = BorderStyle.None
+            };
+            grpExportLog.Controls.Add(_rtbExportLog);
+
+            layout.Controls.Add(grpTable, 0, 0);
+            layout.Controls.Add(pnlRun, 0, 1);
+            layout.Controls.Add(grpExportLog, 0, 2);
             page.Controls.Add(layout);
         }
 
@@ -598,7 +667,11 @@ namespace VbCctvDownloader
             AddTestBtn(grid, 0, 3, "10. Open Player -> Video Downloaded", () =>
                 VmtAutomation.TestOpenPlayerVideoDownloaded(VmtAutomation.FindVmtProcess(), TestLog));
             AddTestBtn(grid, 1, 3, "11. Set Video Path (txtVideoPath)", () =>
-                VmtAutomation.TestSetPlayerRawPath(VmtAutomation.FindVmtProcess(), _txtScanSource.Text.Trim(), TestLog));
+            {
+                var erow = GetActiveExportRow();
+                string src = erow != null && !string.IsNullOrWhiteSpace(erow.RawFolder) ? erow.RawFolder : _settings.RawSourceFolder;
+                return VmtAutomation.TestSetPlayerRawPath(VmtAutomation.FindVmtProcess(), src, TestLog);
+            });
             AddTestBtn(grid, 2, 3, "12. Click 'Open' & List Cameras", () =>
                 VmtAutomation.TestClickOpenAndListCameras(VmtAutomation.FindVmtProcess(), TestLog));
 
@@ -606,21 +679,19 @@ namespace VbCctvDownloader
             {
                 var row = GetActiveQueueRow();
                 string coach = row != null ? row.CoachGroup : "DTC/TC/NDTC";
-                return VmtAutomation.TestSelectCameraAndClickExport(VmtAutomation.FindVmtProcess(), coach, _expCamerasSelection, TestLog);
+                var erow = GetActiveExportRow();
+                string cams = erow != null && !string.IsNullOrWhiteSpace(erow.CamerasCsv) ? erow.CamerasCsv : "ALL (All Cameras)";
+                return VmtAutomation.TestSelectCameraAndClickExport(VmtAutomation.FindVmtProcess(), coach, cams, TestLog, _settings);
             });
             AddTestBtn(grid, 1, 4, "14. Full Export -> MP4 (Verify)", () =>
             {
                 Invoke(new Action(SaveAllState));
-                string src = "", dst = "";
-                DateTime? start = null, end = null;
-                Invoke(new Action(() =>
-                {
-                    src = _txtScanSource.Text.Trim();
-                    dst = _txtConvertDest.Text.Trim();
-                    if (_chkFilterByDate.Checked) { start = _dtpConvStart.Value; end = _dtpConvEnd.Value; }
-                }));
+                var erow = GetActiveExportRow();
+                string src = erow != null && !string.IsNullOrWhiteSpace(erow.RawFolder) ? erow.RawFolder : _settings.RawSourceFolder;
+                string dst = erow != null && !string.IsNullOrWhiteSpace(erow.ExportFolder) ? erow.ExportFolder : _settings.Mp4ExportFolder;
+                string cams = erow != null && !string.IsNullOrWhiteSpace(erow.CamerasCsv) ? erow.CamerasCsv : "ALL (All Cameras)";
                 var proc = VmtAutomation.EnsureVmtRunning(_settings, TestLog);
-                return VmtAutomation.ExportRawFolderViaVmt(proc, src, dst, _expCamerasSelection, start, end, _settings, TestLog, CancellationToken.None);
+                return VmtAutomation.ExportRawFolderViaVmt(proc, src, dst, cams, null, null, _settings, TestLog, CancellationToken.None, null);
             });
             AddTestBtn(grid, 2, 4, "15. Dump Active VMT_M Controls", () =>
             {
@@ -929,11 +1000,24 @@ namespace VbCctvDownloader
                         using (var ping = new Ping())
                         {
                             var rep = await ping.SendPingAsync(ip, 1200);
-                            if (rep.Status == IPStatus.Success) UpdateQueueCell(rowIdx, "Ping", "OK (" + rep.RoundtripTime + "ms)", Color.FromArgb(25, 135, 84));
-                            else UpdateQueueCell(rowIdx, "Ping", "Offline", Color.Firebrick);
+                            if (rep.Status == IPStatus.Success)
+                            {
+                                string okMsg = "OK (" + rep.RoundtripTime + "ms)";
+                                UpdateQueueCell(rowIdx, "Ping", okMsg, Color.FromArgb(25, 135, 84));
+                                Log(string.Format("Ping {0}: [PASS] {1}", ip, okMsg));
+                            }
+                            else
+                            {
+                                UpdateQueueCell(rowIdx, "Ping", "Offline", Color.Firebrick);
+                                Log(string.Format("Ping {0}: [WARN] Offline ({1})", ip, rep.Status));
+                            }
                         }
                     }
-                    catch { UpdateQueueCell(rowIdx, "Ping", "Invalid IP", Color.Firebrick); }
+                    catch
+                    {
+                        UpdateQueueCell(rowIdx, "Ping", "Invalid IP", Color.Firebrick);
+                        Log(string.Format("Ping {0}: [FAIL] Invalid IP", ip));
+                    }
                 }));
             }
             await Task.WhenAll(tasks);
@@ -989,22 +1073,27 @@ namespace VbCctvDownloader
             _btnDownloadQueue.Enabled = false;
             _btnStopBatch.Enabled = true;
             _pbBatch.Minimum = 0;
-            _pbBatch.Maximum = targets.Count;
-            _pbBatch.Value = 0;
+            _pbBatch.Maximum = 100;
+            _pbBatch.Value = 2;
 
             Log(string.Format("=== Starting Download Queue: {0} row(s) -> {1} ===", targets.Count, rawDir));
 
             try
             {
                 Process vmtProc = await Task.Run(() => VmtAutomation.EnsureVmtRunning(_settings, Log), ct);
+                SetProgressSafe(_pbBatch, 4);
                 var loginRes = await Task.Run(() => VmtAutomation.TryAutoLogin(vmtProc, _settings, _automationMap, Log, ct), ct);
                 Log(loginRes.Message);
                 if (!loginRes.Success && loginRes.NeedsManualGuidance && _settings.GuidedFallbackOnUnmatchedUi)
                 {
                     if (await WaitForGuidedActionAsync("", loginRes.Message) == "stop") return;
                 }
+                SetProgressSafe(_pbBatch, 6);
 
                 int doneCount = 0;
+                double basePct = 6.0;
+                double rowSpan = 94.0 / targets.Count;
+
                 foreach (var t in targets)
                 {
                     if (ct.IsCancellationRequested) break;
@@ -1014,6 +1103,8 @@ namespace VbCctvDownloader
                     TryParseRowDates(row, out startDt, out endDt);
                     var hourSlots = VmtAutomation.BuildHourSlots(startDt, endDt);
 
+                    double rowStartPct = basePct + doneCount * rowSpan;
+                    SetProgressSafe(_pbBatch, (int)Math.Round(rowStartPct + rowSpan * 0.05));
                     UpdateQueueCell(rowIdx, "Status", "Connecting...", Color.FromArgb(24, 90, 175));
                     Log(string.Format("--- [{0}/{1}] IP: {2} | Coach: {3} | Cams: {4} | {5} {6}-{7} ---",
                         doneCount + 1, targets.Count, row.IpAddress, row.CoachGroup, row.CamerasCsv, row.DateText, row.FromHour, row.ToHour));
@@ -1024,23 +1115,56 @@ namespace VbCctvDownloader
                     if (connRes.ConnectionFailed)
                     {
                         UpdateQueueCell(rowIdx, "Status", "Conn Error", Color.Firebrick);
-                        doneCount++; _pbBatch.Value = doneCount; continue;
+                        doneCount++;
+                        SetProgressSafe(_pbBatch, (int)Math.Round(basePct + doneCount * rowSpan));
+                        continue;
                     }
                     if (!connRes.Success && connRes.NeedsManualGuidance && _settings.GuidedFallbackOnUnmatchedUi)
                     {
                         string dec = await WaitForGuidedActionAsync(row.IpAddress, connRes.Message);
                         if (dec == "stop") break;
-                        if (dec == "skip") { UpdateQueueCell(rowIdx, "Status", "Skipped", Color.Gray); doneCount++; _pbBatch.Value = doneCount; continue; }
+                        if (dec == "skip")
+                        {
+                            UpdateQueueCell(rowIdx, "Status", "Skipped", Color.Gray);
+                            doneCount++;
+                            SetProgressSafe(_pbBatch, (int)Math.Round(basePct + doneCount * rowSpan));
+                            continue;
+                        }
                     }
 
                     var dummyPair = new NvrPair { SelectedCameras = Enumerable.Range(1, 24).ToList(), NvrCameraCount = 24, IncludeMc = false };
                     bool hadErr = false;
+                    double hourStartBase = rowStartPct + rowSpan * 0.12;
+                    double hourSpan = (rowSpan * 0.88) / Math.Max(1, hourSlots.Count);
+
                     for (int h = 0; h < hourSlots.Count; h++)
                     {
                         if (ct.IsCancellationRequested) break;
                         var slot = hourSlots[h];
+                        double curHourStart = hourStartBase + h * hourSpan;
+                        SetProgressSafe(_pbBatch, (int)Math.Round(curHourStart + hourSpan * 0.1));
                         UpdateQueueCell(rowIdx, "Status", string.Format("DL {0}/{1} ({2:HH:00})", h + 1, hourSlots.Count, slot), Color.FromArgb(24, 90, 175));
-                        var dlRes = await Task.Run(() => VmtAutomation.DownloadHourForPair(vmtProc, dummyPair, slot, rawDir, row.CoachGroup, row.CamerasCsv, _settings, Log, ct), ct);
+
+                        Action<string> hourLog = msg =>
+                        {
+                            Log(msg);
+                            var m = System.Text.RegularExpressions.Regex.Match(msg ?? "", @"Downloading file\s+(\d+)\s+of\s+(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                            if (m.Success)
+                            {
+                                int curF, totF;
+                                if (int.TryParse(m.Groups[1].Value, out curF) && int.TryParse(m.Groups[2].Value, out totF) && totF > 0)
+                                {
+                                    double frac = 0.25 + 0.70 * Math.Min(1.0, (double)curF / totF);
+                                    SetProgressSafe(_pbBatch, (int)Math.Round(curHourStart + hourSpan * frac));
+                                }
+                            }
+                            else if ((msg ?? "").IndexOf("Fast download", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                SetProgressSafe(_pbBatch, (int)Math.Round(curHourStart + hourSpan * 0.22));
+                            }
+                        };
+
+                        var dlRes = await Task.Run(() => VmtAutomation.DownloadHourForPair(vmtProc, dummyPair, slot, rawDir, row.CoachGroup, row.CamerasCsv, _settings, hourLog, ct), ct);
                         Log("  " + dlRes.Message);
                         if (!dlRes.Success)
                         {
@@ -1053,14 +1177,15 @@ namespace VbCctvDownloader
                                 hadErr = false;
                             }
                         }
+                        SetProgressSafe(_pbBatch, (int)Math.Round(curHourStart + hourSpan));
                     }
 
                     UpdateQueueCell(rowIdx, "Status", hadErr ? "Check Log" : "Downloaded", hadErr ? Color.DarkOrange : Color.FromArgb(25, 135, 84));
                     doneCount++;
-                    _pbBatch.Value = doneCount;
+                    SetProgressSafe(_pbBatch, (int)Math.Round(basePct + doneCount * rowSpan));
                 }
 
-                _txtScanSource.Text = rawDir;
+                if (!ct.IsCancellationRequested) SetProgressSafe(_pbBatch, 100);
                 Log("=== Download queue finished! Use Tab 2 ('2. Export to MP4 (Office)') to export MP4s anytime. ===");
             }
             catch (OperationCanceledException) { Log("Download cancelled."); }
@@ -1076,118 +1201,741 @@ namespace VbCctvDownloader
         }
 
         // =========================================================================
-        // PART 2: Export Only (Office - Offline)
+        // PART 2: Export Queue (Office - Multi-Row)
         // =========================================================================
-        private void ScanFiles()
+        private ExportQueueRow GetActiveExportRow()
         {
-            _scannedFiles.Clear();
-            _dgvFiles.Rows.Clear();
-
-            string src = _txtScanSource.Text.Trim();
-            string dst = _txtConvertDest.Text.Trim();
-            DateTime? start = _chkFilterByDate.Checked ? (DateTime?)_dtpConvStart.Value : null;
-            DateTime? end = _chkFilterByDate.Checked ? (DateTime?)_dtpConvEnd.Value : null;
-            string camFilter = _expCamerasSelection;
-
-            if (!Directory.Exists(src)) { _lblConvertSummary.Text = "Source folder does not exist: " + src; return; }
-
-            var all = MediaProcessor.ScanRawFiles(src, dst, start, end);
-            _scannedFiles = CameraCatalog.IsAll(camFilter)
-                ? all
-                : all.Where(f => CameraCatalog.MatchesAnyCamera(f.FileName, camFilter)).ToList();
-
-            foreach (var f in _scannedFiles)
-            {
-                int idx = _dgvFiles.Rows.Add(f.Coach, f.Camera, f.DateDisplay, f.TimeDisplay, f.SizeDisplay, f.FileName, f.Status);
-                if (f.HasExistingMp4) _dgvFiles.Rows[idx].Cells["Status"].Style.ForeColor = Color.FromArgb(25, 135, 84);
-            }
-            _lblConvertSummary.Text = string.Format("Found {0} raw file(s) ({1:0.0} MB).", _scannedFiles.Count, _scannedFiles.Sum(f => f.SizeBytes) / (1024.0 * 1024.0));
+            SyncExportGridToQueue();
+            if (_exportQueue.Count == 0) return null;
+            if (_dgvExportQueue != null && _dgvExportQueue.CurrentRow != null &&
+                _dgvExportQueue.CurrentRow.Index >= 0 && _dgvExportQueue.CurrentRow.Index < _exportQueue.Count)
+                return _exportQueue[_dgvExportQueue.CurrentRow.Index];
+            return _exportQueue[0];
         }
 
-        private async Task RunConvertAsync()
+        private void LoadExportQueueIntoGrid()
         {
-            if (_scannedFiles.Count == 0) { ScanFiles(); if (_scannedFiles.Count == 0) return; }
-            string dst = _txtConvertDest.Text.Trim();
-            if (!Directory.Exists(dst)) Directory.CreateDirectory(dst);
-
-            bool keepRaw = _chkConvKeepRaw.Checked;
-            string ffmpeg = _settings.FfmpegPath;
-            _convertCts = new CancellationTokenSource();
-            var ct = _convertCts.Token;
-
-            _btnRunConvert.Enabled = false; _btnExportVmt.Enabled = false; _btnStopConvert.Enabled = true;
-            _pbConvert.Minimum = 0; _pbConvert.Maximum = _scannedFiles.Count; _pbConvert.Value = 0;
-
-            int ok = 0, fail = 0, enc = 0;
-            for (int i = 0; i < _scannedFiles.Count; i++)
+            if (_dgvExportQueue == null) return;
+            _dgvExportQueue.Rows.Clear();
+            foreach (var r in _exportQueue)
             {
-                if (ct.IsCancellationRequested) break;
-                var f = _scannedFiles[i];
-                string err = "";
-                bool success = await Task.Run(() => MediaProcessor.ConvertAndOrganize(f, ffmpeg, true, keepRaw, Log, ct, out err), ct);
-                if (success) { ok++; _dgvFiles.Rows[i].Cells["Status"].Value = f.Status; _dgvFiles.Rows[i].Cells["Status"].Style.ForeColor = Color.FromArgb(25, 135, 84); }
-                else
+                _dgvExportQueue.Rows.Add(
+                    r.RawFolder ?? "",
+                    "...",
+                    r.ExportFolder ?? "",
+                    "...",
+                    r.CamerasCsv ?? "ALL (All Cameras)",
+                    "Pick...",
+                    r.Enabled,
+                    "Run",
+                    r.Status ?? "Ready");
+            }
+
+            for (int i = 0; i < _dgvExportQueue.Rows.Count; i++)
+            {
+                string raw = Convert.ToString(_dgvExportQueue.Rows[i].Cells["RawFolder"].Value ?? "").Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(raw) && Directory.Exists(raw))
+                    AnalyzeAndPopulateExportRow(i, true);
+            }
+        }
+
+        private void SyncExportGridToQueue()
+        {
+            if (_dgvExportQueue == null) return;
+            _exportQueue.Clear();
+            foreach (DataGridViewRow gr in _dgvExportQueue.Rows)
+            {
+                _exportQueue.Add(new ExportQueueRow
                 {
-                    fail++;
-                    if (err.StartsWith("Encrypted VMT raw file", StringComparison.OrdinalIgnoreCase)) enc++;
-                    _dgvFiles.Rows[i].Cells["Status"].Value = err;
-                    _dgvFiles.Rows[i].Cells["Status"].Style.ForeColor = Color.Firebrick;
-                }
-                _pbConvert.Value = i + 1;
-            }
-
-            _btnRunConvert.Enabled = true; _btnExportVmt.Enabled = true; _btnStopConvert.Enabled = false;
-            _lblConvertSummary.Text = string.Format("Finished: {0} converted, {1} skipped/error.", ok, fail);
-            if (enc > 0)
-            {
-                MessageBox.Show(enc + " file(s) are encrypted VMT downloads. Click the green 'Export Raw Folder via VMT_M -> MP4' button to decrypt and export them cleanly via VMT_M.",
-                    "Encrypted Files", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    RawFolder = Convert.ToString(gr.Cells["RawFolder"].Value ?? "").Trim().Trim('"'),
+                    ExportFolder = Convert.ToString(gr.Cells["ExportFolder"].Value ?? "").Trim().Trim('"'),
+                    CamerasCsv = Convert.ToString(gr.Cells["Cameras"].Value ?? "ALL (All Cameras)").Trim(),
+                    Enabled = Convert.ToBoolean(gr.Cells["Enabled"].Value ?? true),
+                    Status = Convert.ToString(gr.Cells["Status"].Value ?? "Ready").Trim()
+                });
             }
         }
 
-        private async Task RunExportViaVmtAsync()
+        private void AddNewExportRow()
+        {
+            SyncExportGridToQueue();
+            string defaultExport = _exportQueue.Count > 0 && !string.IsNullOrWhiteSpace(_exportQueue[_exportQueue.Count - 1].ExportFolder)
+                ? _exportQueue[_exportQueue.Count - 1].ExportFolder
+                : _settings.Mp4ExportFolder;
+
+            string chosenRaw = "";
+            using (var dlg = new FolderBrowserDialog
+            {
+                Description = "Select Raw CCTV Folder to Export",
+                SelectedPath = Directory.Exists(_settings.RawSourceFolder) ? _settings.RawSourceFolder : ""
+            })
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                    chosenRaw = dlg.SelectedPath;
+            }
+
+            var row = new ExportQueueRow
+            {
+                Enabled = true,
+                RawFolder = chosenRaw,
+                ExportFolder = defaultExport,
+                CamerasCsv = "ALL (All Cameras)",
+                Status = string.IsNullOrWhiteSpace(chosenRaw) ? "Select Raw Folder" : "Ready"
+            };
+            _exportQueue.Add(row);
+
+            int idx = _dgvExportQueue.Rows.Add(
+                row.RawFolder, "...", row.ExportFolder, "...",
+                row.CamerasCsv, "Pick...", row.Enabled, "Run", row.Status);
+            _dgvExportQueue.CurrentCell = _dgvExportQueue.Rows[idx].Cells["RawFolder"];
+
+            if (!string.IsNullOrWhiteSpace(chosenRaw))
+                AnalyzeAndPopulateExportRow(idx, false);
+
+            Storage.SaveExportQueue(_exportQueue);
+        }
+
+        private void DeleteSelectedExportRow()
+        {
+            if (_dgvExportQueue.SelectedRows.Count == 0 && _dgvExportQueue.CurrentRow == null) return;
+            int idx = _dgvExportQueue.SelectedRows.Count > 0 ? _dgvExportQueue.SelectedRows[0].Index : _dgvExportQueue.CurrentRow.Index;
+            if (idx >= 0 && idx < _dgvExportQueue.Rows.Count)
+            {
+                _dgvExportQueue.Rows.RemoveAt(idx);
+                SyncExportGridToQueue();
+                Storage.SaveExportQueue(_exportQueue);
+            }
+        }
+
+        private void AnalyzeAndPopulateExportRow(int rowIndex, bool preserveExistingCameraFilter)
+        {
+            if (rowIndex < 0 || rowIndex >= _dgvExportQueue.Rows.Count) return;
+            var gridRow = _dgvExportQueue.Rows[rowIndex];
+            string src = Convert.ToString(gridRow.Cells["RawFolder"].Value ?? "").Trim().Trim('"');
+            string dst = Convert.ToString(gridRow.Cells["ExportFolder"].Value ?? "").Trim().Trim('"');
+
+            if (string.IsNullOrWhiteSpace(src) || !Directory.Exists(src))
+            {
+                gridRow.Cells["Status"].Value = string.IsNullOrWhiteSpace(src) ? "Select Raw Folder" : "Folder not found";
+                gridRow.Cells["Status"].Style.ForeColor = Color.DarkOrange;
+                return;
+            }
+
+            var analysis = MediaProcessor.AnalyzeRawFolder(src, dst, null, null);
+            if (analysis.Cameras.Count == 0)
+            {
+                if (!preserveExistingCameraFilter)
+                    gridRow.Cells["Cameras"].Value = "ALL (All Cameras)";
+                gridRow.Cells["Status"].Value = "No raw files found";
+                gridRow.Cells["Status"].Style.ForeColor = Color.DarkOrange;
+                return;
+            }
+
+            string currentCam = Convert.ToString(gridRow.Cells["Cameras"].Value ?? "");
+            if (!preserveExistingCameraFilter || CameraCatalog.IsAll(currentCam))
+            {
+                gridRow.Cells["Cameras"].Value = FormatRowDetectedCamerasSummary(analysis.Cameras);
+            }
+
+            gridRow.Cells["Status"].Value = string.Format("{0} cam(s) ready ({1} files)",
+                analysis.Cameras.Count, analysis.Files.Count);
+            gridRow.Cells["Status"].Style.ForeColor = Color.FromArgb(22, 54, 99);
+            Log(string.Format("Analyzed '{0}': {1} camera(s), {2} raw file(s) ({3})",
+                src, analysis.Cameras.Count, analysis.Files.Count, RawVideoFile.FormatSize(analysis.TotalBytes)));
+            SyncExportGridToQueue();
+            Storage.SaveExportQueue(_exportQueue);
+        }
+
+        private static string FormatRowDetectedCamerasSummary(IEnumerable<DetectedCameraInfo> cams)
+        {
+            var list = (cams ?? Enumerable.Empty<DetectedCameraInfo>()).ToList();
+            if (list.Count == 0) return "ALL (All Cameras)";
+            var labels = list.Select(c => string.IsNullOrWhiteSpace(c.Coach) || c.Coach == "UNKNOWN"
+                ? c.CameraCode
+                : string.Format("{0} [{1}]", c.CameraCode, c.Coach));
+            return string.Format("ALL ({0}: {1})", list.Count, string.Join(", ", labels));
+        }
+
+        private void DgvExportQueue_CellEndEdit(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0) return;
+            string col = _dgvExportQueue.Columns[e.ColumnIndex].Name;
+            if (col == "RawFolder")
+            {
+                AnalyzeAndPopulateExportRow(e.RowIndex, false);
+            }
+            else
+            {
+                SyncExportGridToQueue();
+                Storage.SaveExportQueue(_exportQueue);
+            }
+        }
+
+        private async void DgvExportQueue_CellContentClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0) return;
+            string col = _dgvExportQueue.Columns[e.ColumnIndex].Name;
+            var gridRow = _dgvExportQueue.Rows[e.RowIndex];
+
+            if (col == "BrowseRaw")
+            {
+                string current = Convert.ToString(gridRow.Cells["RawFolder"].Value ?? "").Trim().Trim('"');
+                using (var dlg = new FolderBrowserDialog
+                {
+                    Description = "Select Raw CCTV Folder",
+                    SelectedPath = Directory.Exists(current) ? current : ""
+                })
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK)
+                    {
+                        gridRow.Cells["RawFolder"].Value = dlg.SelectedPath;
+                        AnalyzeAndPopulateExportRow(e.RowIndex, false);
+                    }
+                }
+            }
+            else if (col == "BrowseExport")
+            {
+                string current = Convert.ToString(gridRow.Cells["ExportFolder"].Value ?? "").Trim().Trim('"');
+                using (var dlg = new FolderBrowserDialog
+                {
+                    Description = "Select Export MP4 Destination Folder",
+                    SelectedPath = Directory.Exists(current) ? current : ""
+                })
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK)
+                    {
+                        gridRow.Cells["ExportFolder"].Value = dlg.SelectedPath;
+                        SyncExportGridToQueue();
+                        Storage.SaveExportQueue(_exportQueue);
+                    }
+                }
+            }
+            else if (col == "PickCams" || col == "Cameras")
+            {
+                string src = Convert.ToString(gridRow.Cells["RawFolder"].Value ?? "").Trim().Trim('"');
+                string dst = Convert.ToString(gridRow.Cells["ExportFolder"].Value ?? "").Trim().Trim('"');
+                string currentCsv = Convert.ToString(gridRow.Cells["Cameras"].Value ?? "ALL (All Cameras)");
+                string picked = ShowExportCameraPicker(src, dst, currentCsv);
+                if (picked != null)
+                {
+                    gridRow.Cells["Cameras"].Value = picked;
+                    SyncExportGridToQueue();
+                    Storage.SaveExportQueue(_exportQueue);
+                }
+            }
+            else if (col == "RunRow")
+            {
+                if (_convertCts != null && !_btnRunExportQueue.Enabled)
+                {
+                    MessageBox.Show("An export is already running. Click Stop first or wait for it to finish.", "Export Running", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                await RunExportQueueRowsAsync(new List<int> { e.RowIndex });
+            }
+        }
+
+        private async Task RunCheckedExportRowsAsync()
+        {
+            SyncExportGridToQueue();
+            var indices = new List<int>();
+            for (int i = 0; i < _exportQueue.Count; i++)
+            {
+                if (_exportQueue[i].Enabled) indices.Add(i);
+            }
+            if (indices.Count == 0)
+            {
+                MessageBox.Show("Include at least one row (or click 'Run' on a specific row).", "Export Queue", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            await RunExportQueueRowsAsync(indices);
+        }
+
+        private async Task RunExportQueueRowsAsync(List<int> rowIndices)
         {
             SaveAllState();
-            string srcFolder = _txtScanSource.Text.Trim();
-            string mp4Folder = _txtConvertDest.Text.Trim();
-            string camFilter = _expCamerasSelection;
+            if (rowIndices == null || rowIndices.Count == 0) return;
 
-            if (!Directory.Exists(srcFolder)) { MessageBox.Show("Source folder does not exist: " + srcFolder, "Export", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            if (string.IsNullOrWhiteSpace(mp4Folder)) { MessageBox.Show("Choose an Export MP4 Folder first.", "Export", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            if (!Directory.Exists(mp4Folder)) Directory.CreateDirectory(mp4Folder);
-
-            DateTime? start = _chkFilterByDate.Checked ? (DateTime?)_dtpConvStart.Value : null;
-            DateTime? end = _chkFilterByDate.Checked ? (DateTime?)_dtpConvEnd.Value : null;
+            foreach (int idx in rowIndices)
+            {
+                if (idx < 0 || idx >= _exportQueue.Count) continue;
+                var row = _exportQueue[idx];
+                if (string.IsNullOrWhiteSpace(row.RawFolder) || !Directory.Exists(row.RawFolder))
+                {
+                    UpdateExportQueueCell(idx, "Status", "Invalid Raw Folder", Color.Firebrick);
+                    MessageBox.Show(string.Format("Row {0}: Raw Folder does not exist:\n{1}", idx + 1, row.RawFolder), "Export", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (string.IsNullOrWhiteSpace(row.ExportFolder))
+                {
+                    UpdateExportQueueCell(idx, "Status", "Missing Export Location", Color.Firebrick);
+                    MessageBox.Show(string.Format("Row {0}: Choose an Export Location first.", idx + 1), "Export", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (!Directory.Exists(row.ExportFolder))
+                    Directory.CreateDirectory(row.ExportFolder);
+            }
 
             _convertCts = new CancellationTokenSource();
             var ct = _convertCts.Token;
-            _btnRunConvert.Enabled = false; _btnExportVmt.Enabled = false; _btnStopConvert.Enabled = true;
-            _lblConvertSummary.Text = "Driving VMT_M (Player -> Video Downloaded -> EXPORT)...";
+            _btnRunExportQueue.Enabled = false;
+            _btnAddExportRow.Enabled = false;
+            _btnDelExportRow.Enabled = false;
+            _btnClearExportRows.Enabled = false;
+            _btnStopExport.Enabled = true;
+            _pbExport.Minimum = 0;
+            _pbExport.Maximum = 100;
+            _pbExport.Value = 2;
 
             try
             {
-                Process proc = await Task.Run(() => VmtAutomation.EnsureVmtRunning(_settings, Log), ct);
-                var loginRes = await Task.Run(() => VmtAutomation.TryAutoLogin(proc, _settings, _automationMap, Log, ct), ct);
-                Log(loginRes.Message);
-                if (!loginRes.Success) { MessageBox.Show(loginRes.Message, "VMT_M Login", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                Process proc = VmtAutomation.FindVmtProcess();
+                bool alreadyLoggedIn = proc != null && await Task.Run(() => VmtAutomation.IsVmtAlreadyLoggedIn(proc), ct);
 
-                var res = await Task.Run(() => VmtAutomation.ExportRawFolderViaVmt(proc, srcFolder, mp4Folder, camFilter, start, end, _settings, Log, ct), ct);
-                _lblConvertSummary.Text = res.Message;
-                Log(res.Message);
-                MessageBox.Show(res.Message, "Export via VMT_M", MessageBoxButtons.OK, res.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                if (alreadyLoggedIn)
+                {
+                    Log("VMT_M is already open (PID " + proc.Id + ") — skipping login and proceeding directly to Player -> Video Downloaded.");
+                    _lblExportSummary.Text = "VMT_M already open — clicking Video Downloaded...";
+                    UpdateExportQueueCell(rowIndices[0], "Status", "Video Downloaded...", Color.FromArgb(24, 90, 175));
+                }
+                else
+                {
+                    if (proc == null && string.IsNullOrEmpty(_txtPassword.Text))
+                    {
+                        if (!PromptVmtCredentials())
+                        {
+                            _lblExportSummary.Text = "Export cancelled (VMT_M password not entered).";
+                            return;
+                        }
+                        SaveAllState();
+                    }
+
+                    _lblExportSummary.Text = proc == null
+                        ? "VMT_M is not open — launching VMT_M..."
+                        : "Connecting to VMT_M...";
+                    UpdateExportQueueCell(rowIndices[0], "Status", "Opening VMT_M...", Color.FromArgb(24, 90, 175));
+
+                    proc = await Task.Run(() => VmtAutomation.EnsureVmtRunning(_settings, Log), ct);
+                    SetProgressSafe(_pbExport, 5);
+                    var loginRes = await Task.Run(() => VmtAutomation.TryAutoLogin(proc, _settings, _automationMap, Log, ct), ct);
+                    Log(loginRes.Message);
+                    if (!loginRes.Success && string.IsNullOrEmpty(_txtPassword.Text) && !ct.IsCancellationRequested)
+                    {
+                        if (PromptVmtCredentials())
+                        {
+                            SaveAllState();
+                            loginRes = await Task.Run(() => VmtAutomation.TryAutoLogin(proc, _settings, _automationMap, Log, ct), ct);
+                            Log(loginRes.Message);
+                        }
+                    }
+                    if (!loginRes.Success)
+                    {
+                        UpdateExportQueueCell(rowIndices[0], "Status", "Login needed", Color.DarkOrange);
+                        _lblExportSummary.Text = loginRes.Message;
+                        MessageBox.Show(loginRes.Message, "VMT_M Login", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+                SetProgressSafe(_pbExport, 8);
+
+                int completedRows = 0;
+                double basePct = 8.0;
+                double rowSpan = 92.0 / rowIndices.Count;
+
+                for (int r = 0; r < rowIndices.Count; r++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    int rowIdx = rowIndices[r];
+                    var row = _exportQueue[rowIdx];
+
+                    double rowStartPct = basePct + r * rowSpan;
+                    SetProgressSafe(_pbExport, (int)Math.Round(rowStartPct + rowSpan * 0.04));
+                    UpdateExportQueueCell(rowIdx, "Status", "Exporting...", Color.FromArgb(24, 90, 175));
+                    _lblExportSummary.Text = string.Format("Exporting row {0}/{1}: {2} -> {3}",
+                        r + 1, rowIndices.Count, row.RawFolder, row.ExportFolder);
+
+                    // Cameras are already read & selectable in the export row when the folder is added/loaded,
+                    // so skip any mid-export camera selection popup and export the row's camera selection directly.
+                    Func<List<LoadedVmtCamera>, List<int>> promptCb = null;
+
+                    int camIdx = 0;
+                    int camTot = 1;
+                    Action<string> exportLog = msg =>
+                    {
+                        Log(msg);
+                        string s = msg ?? "";
+                        var mCam = System.Text.RegularExpressions.Regex.Match(s, @"\[(\d+)/(\d+)\]\s+Selecting camera");
+                        if (mCam.Success)
+                        {
+                            int.TryParse(mCam.Groups[1].Value, out camIdx);
+                            int.TryParse(mCam.Groups[2].Value, out camTot);
+                            double camStart = rowStartPct + rowSpan * (0.12 + 0.85 * ((double)Math.Max(0, camIdx - 1) / Math.Max(1, camTot)));
+                            SetProgressSafe(_pbExport, (int)Math.Round(camStart));
+                            return;
+                        }
+
+                        double cBase = rowStartPct + rowSpan * (0.12 + 0.85 * ((double)Math.Max(0, camIdx - 1) / Math.Max(1, camTot)));
+                        double cSpan = (rowSpan * 0.85) / Math.Max(1, camTot);
+                        if (s.IndexOf("Video loaded", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            s.IndexOf("Verified camera selected", StringComparison.OrdinalIgnoreCase) >= 0)
+                            SetProgressSafe(_pbExport, (int)Math.Round(cBase + cSpan * 0.30));
+                        else if (s.IndexOf("Clicked Accept", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 s.IndexOf("Saving MP4", StringComparison.OrdinalIgnoreCase) >= 0)
+                            SetProgressSafe(_pbExport, (int)Math.Round(cBase + cSpan * 0.45));
+                        else if (s.IndexOf("Export progress popup active", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 s.IndexOf("FILES EXPORT", StringComparison.OrdinalIgnoreCase) >= 0)
+                            SetProgressSafe(_pbExport, (int)Math.Round(cBase + cSpan * 0.60));
+                        else if (s.IndexOf("Processing", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 s.IndexOf("Exporting files", StringComparison.OrdinalIgnoreCase) >= 0)
+                            SetProgressSafe(_pbExport, (int)Math.Round(cBase + cSpan * 0.78));
+                        else if (s.IndexOf("Export complete", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 s.IndexOf("Exportiing Video Completed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 s.IndexOf("Verified MP4", StringComparison.OrdinalIgnoreCase) >= 0)
+                            SetProgressSafe(_pbExport, (int)Math.Round(cBase + cSpan * 0.95));
+                    };
+
+                    try { this.SendToBack(); } catch { }
+                    var res = await Task.Run(() => VmtAutomation.ExportRawFolderViaVmt(
+                        proc, row.RawFolder, row.ExportFolder, row.CamerasCsv,
+                        null, null, _settings, exportLog, ct, promptCb), ct);
+
+                    Log(string.Format("[Row {0}] {1}", rowIdx + 1, res.Message));
+                    if (res.Success)
+                    {
+                        completedRows++;
+                        UpdateExportQueueCell(rowIdx, "Status", "Completed (" + ExtractExportCountTag(res.Message) + ")", Color.FromArgb(25, 135, 84));
+                    }
+                    else
+                    {
+                        UpdateExportQueueCell(rowIdx, "Status", res.Message, ct.IsCancellationRequested ? Color.DarkOrange : Color.Firebrick);
+                    }
+
+                    SetProgressSafe(_pbExport, (int)Math.Round(basePct + (r + 1) * rowSpan));
+                    SyncExportGridToQueue();
+                    Storage.SaveExportQueue(_exportQueue);
+                }
+
+                if (!ct.IsCancellationRequested) SetProgressSafe(_pbExport, 100);
+                string summary = string.Format("Finished: {0}/{1} export row(s) completed.", completedRows, rowIndices.Count);
+                _lblExportSummary.Text = summary;
+                Log(summary);
+                MessageBox.Show(summary, "Export Complete", MessageBoxButtons.OK,
+                    completedRows == rowIndices.Count ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            catch (OperationCanceledException)
+            {
+                _lblExportSummary.Text = "Export cancelled.";
+                Log("Export cancelled.");
             }
             catch (Exception ex)
             {
-                _lblConvertSummary.Text = "Error: " + ex.Message;
+                _lblExportSummary.Text = "Error: " + ex.Message;
                 Log("Export error: " + ex.Message);
                 MessageBox.Show(ex.Message, "Export Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
-            finally { _btnRunConvert.Enabled = true; _btnExportVmt.Enabled = true; _btnStopConvert.Enabled = false; }
+            finally
+            {
+                _btnRunExportQueue.Enabled = true;
+                _btnAddExportRow.Enabled = true;
+                _btnDelExportRow.Enabled = true;
+                _btnClearExportRows.Enabled = true;
+                _btnStopExport.Enabled = false;
+                SyncExportGridToQueue();
+                Storage.SaveExportQueue(_exportQueue);
+            }
+        }
+
+        private static string ExtractExportCountTag(string message)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(message ?? "", @"\d+/\d+");
+            return m.Success ? m.Value + " MP4" : "Done";
+        }
+
+        private void UpdateExportQueueCell(int rowIndex, string columnName, string text, Color foreColor)
+        {
+            if (rowIndex < 0) return;
+            if (InvokeRequired) { BeginInvoke(new Action(() => UpdateExportQueueCell(rowIndex, columnName, text, foreColor))); return; }
+            if (rowIndex < _dgvExportQueue.Rows.Count)
+            {
+                var cell = _dgvExportQueue.Rows[rowIndex].Cells[columnName];
+                cell.Value = text;
+                cell.Style.ForeColor = foreColor;
+            }
         }
 
         // =========================================================================
         // Popups & Helpers
         // =========================================================================
+        private bool PromptVmtCredentials()
+        {
+            using (var f = new Form
+            {
+                Text = "VMT_M Login Credentials",
+                Size = new Size(360, 210),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                TopMost = true,
+                Font = new Font("Segoe UI", 9.5f),
+                BackColor = Color.FromArgb(245, 247, 250)
+            })
+            {
+                var lblInfo = new Label { Text = "Enter VMT_M login credentials to open & sign in:", Location = new Point(14, 12), AutoSize = true, Font = new Font("Segoe UI", 9f, FontStyle.Bold), ForeColor = Color.FromArgb(22, 54, 99) };
+                var lblUser = new Label { Text = "Username:", Location = new Point(14, 44), AutoSize = true };
+                var txtUser = new TextBox { Location = new Point(100, 41), Width = 224, Text = string.IsNullOrWhiteSpace(_txtUsername.Text) ? "admin" : _txtUsername.Text.Trim() };
+                var lblPass = new Label { Text = "Password:", Location = new Point(14, 78), AutoSize = true };
+                var txtPass = new TextBox { Location = new Point(100, 75), Width = 224, UseSystemPasswordChar = true, Text = _txtPassword.Text };
+                var chkSave = new CheckBox { Text = "Save password for next time", Location = new Point(100, 106), AutoSize = true, Checked = true };
+
+                var btnOk = new Button { Text = "Continue", Location = new Point(156, 136), Size = new Size(84, 30), DialogResult = DialogResult.OK, BackColor = Color.FromArgb(25, 135, 84), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+                var btnCancel = new Button { Text = "Cancel", Location = new Point(246, 136), Size = new Size(78, 30), DialogResult = DialogResult.Cancel };
+
+                f.Controls.AddRange(new Control[] { lblInfo, lblUser, txtUser, lblPass, txtPass, chkSave, btnOk, btnCancel });
+                f.AcceptButton = btnOk;
+                f.CancelButton = btnCancel;
+                f.Shown += (s, e) => { txtPass.Focus(); };
+
+                if (f.ShowDialog(this) != DialogResult.OK) return false;
+
+                _txtUsername.Text = txtUser.Text.Trim();
+                _txtPassword.Text = txtPass.Text;
+                _chkRememberPass.Checked = chkSave.Checked;
+                _settings.Username = _txtUsername.Text;
+                _settings.Password = _txtPassword.Text;
+                _settings.RememberCredentials = chkSave.Checked;
+                return true;
+            }
+        }
+
+        private List<int> PromptLoadedVmtCamerasForRow(int rowIndex, List<LoadedVmtCamera> loaded)
+        {
+            if (loaded == null || loaded.Count == 0)
+                return new List<int>();
+
+            if (InvokeRequired)
+                return (List<int>)Invoke(new Func<int, List<LoadedVmtCamera>, List<int>>(PromptLoadedVmtCamerasForRow), rowIndex, loaded);
+
+            string currentFilter = "ALL (All Cameras)";
+            if (rowIndex >= 0 && rowIndex < _dgvExportQueue.Rows.Count)
+            {
+                currentFilter = Convert.ToString(_dgvExportQueue.Rows[rowIndex].Cells["Cameras"].Value ?? "ALL (All Cameras)");
+                if (CameraCatalog.IsAll(currentFilter))
+                {
+                    string loadedSummary = string.Format("ALL ({0}: {1})", loaded.Count,
+                        string.Join(", ", loaded.Select(c => string.IsNullOrWhiteSpace(c.Coach) ? c.Camera : string.Format("{0} [{1}]", c.Camera, c.Coach))));
+                    _dgvExportQueue.Rows[rowIndex].Cells["Cameras"].Value = loadedSummary;
+                    currentFilter = loadedSummary;
+                }
+            }
+            _lblExportSummary.Text = "Loaded in VMT_M (" + loaded.Count + "): " + string.Join(", ", loaded.Select(c => c.DisplayLabel));
+
+            var preSelected = new HashSet<string>(CameraCatalog.ParseList(currentFilter), StringComparer.OrdinalIgnoreCase);
+            bool anyMatch = loaded.Any(c => preSelected.Contains(c.Camera));
+            bool checkAllDefault = CameraCatalog.IsAll(currentFilter) || !anyMatch;
+
+            using (var f = new Form
+            {
+                Text = "Loaded Videos in VMT_M — Select Videos to Export",
+                Size = new Size(520, 410),
+                StartPosition = FormStartPosition.CenterScreen,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                TopMost = true,
+                Font = new Font("Segoe UI", 9.5f),
+                BackColor = Color.FromArgb(245, 247, 250)
+            })
+            {
+                var lblTitle = new Label
+                {
+                    Text = string.Format("VMT_M loaded {0} video(s). Choose which video(s) to export:", loaded.Count),
+                    Location = new Point(14, 12),
+                    Size = new Size(476, 22),
+                    Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                    ForeColor = Color.FromArgb(22, 54, 99)
+                };
+
+                var lv = new ListView
+                {
+                    Location = new Point(14, 42),
+                    Size = new Size(476, 232),
+                    View = View.Details,
+                    CheckBoxes = true,
+                    FullRowSelect = true,
+                    GridLines = true,
+                    HeaderStyle = ColumnHeaderStyle.Nonclickable,
+                    Font = new Font("Segoe UI", 9.5f),
+                    BackColor = Color.White
+                };
+                lv.Columns.Add("Camera", 170);
+                lv.Columns.Add("Coach / NVR", 280);
+
+                bool initializing = true;
+                foreach (var cam in loaded)
+                {
+                    var item = new ListViewItem(cam.Camera);
+                    item.SubItems.Add(string.IsNullOrWhiteSpace(cam.Coach) ? "--" : cam.Coach);
+                    item.Tag = cam;
+                    item.Checked = checkAllDefault || preSelected.Contains(cam.Camera);
+                    lv.Items.Add(item);
+                }
+                initializing = false;
+
+                var lblCountdown = new Label
+                {
+                    Location = new Point(14, 282),
+                    Size = new Size(476, 24),
+                    Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                    ForeColor = Color.FromArgb(20, 100, 60)
+                };
+
+                var btnExportAll = new Button
+                {
+                    Text = "Export All (10s)",
+                    Location = new Point(14, 316),
+                    Size = new Size(160, 36),
+                    BackColor = Color.FromArgb(25, 135, 84),
+                    ForeColor = Color.White,
+                    FlatStyle = FlatStyle.Flat,
+                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                };
+                var btnExportSel = new Button
+                {
+                    Text = "Export Selected",
+                    Location = new Point(184, 316),
+                    Size = new Size(150, 36),
+                    BackColor = Color.FromArgb(24, 90, 175),
+                    ForeColor = Color.White,
+                    FlatStyle = FlatStyle.Flat,
+                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                };
+                var btnCancel = new Button
+                {
+                    Text = "Cancel",
+                    Location = new Point(398, 316),
+                    Size = new Size(92, 36),
+                    DialogResult = DialogResult.Cancel
+                };
+
+                bool exportAllChosen = false;
+                bool timerPaused = false;
+                int secondsLeft = 10;
+                var autoTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+
+                Action updateUiState = () =>
+                {
+                    int checkedCount = 0;
+                    foreach (ListViewItem it in lv.Items) if (it.Checked) checkedCount++;
+                    btnExportSel.Enabled = checkedCount > 0;
+                    btnExportSel.Text = string.Format("Export Selected ({0})", checkedCount);
+                    if (timerPaused)
+                    {
+                        btnExportAll.Text = "Export All";
+                        lblCountdown.Text = "Timer paused — pick video(s) and click 'Export Selected' or 'Export All'.";
+                        lblCountdown.ForeColor = Color.FromArgb(55, 65, 81);
+                    }
+                    else
+                    {
+                        btnExportAll.Text = string.Format("Export All ({0}s)", secondsLeft);
+                        lblCountdown.Text = string.Format("No response? Exporting ALL {0} video(s) automatically in {1}s...", loaded.Count, secondsLeft);
+                    }
+                };
+
+                Action pauseTimer = () =>
+                {
+                    if (timerPaused) return;
+                    timerPaused = true;
+                    autoTimer.Stop();
+                    updateUiState();
+                };
+
+                autoTimer.Tick += (s, e) =>
+                {
+                    secondsLeft--;
+                    if (secondsLeft <= 0)
+                    {
+                        autoTimer.Stop();
+                        exportAllChosen = true;
+                        f.DialogResult = DialogResult.Yes;
+                        f.Close();
+                        return;
+                    }
+                    updateUiState();
+                };
+
+                lv.ItemChecked += (s, e) =>
+                {
+                    if (initializing) return;
+                    pauseTimer();
+                    updateUiState();
+                };
+                lv.MouseDown += (s, e) => pauseTimer();
+                lv.KeyDown += (s, e) => pauseTimer();
+
+                btnExportAll.Click += (s, e) =>
+                {
+                    autoTimer.Stop();
+                    exportAllChosen = true;
+                    f.DialogResult = DialogResult.Yes;
+                    f.Close();
+                };
+                btnExportSel.Click += (s, e) =>
+                {
+                    autoTimer.Stop();
+                    exportAllChosen = false;
+                    f.DialogResult = DialogResult.OK;
+                    f.Close();
+                };
+                btnCancel.Click += (s, e) => autoTimer.Stop();
+
+                f.Controls.AddRange(new Control[] { lblTitle, lv, lblCountdown, btnExportAll, btnExportSel, btnCancel });
+                f.AcceptButton = btnExportSel;
+                f.CancelButton = btnCancel;
+                f.Shown += (s, e) =>
+                {
+                    updateUiState();
+                    f.Activate();
+                    f.BringToFront();
+                    autoTimer.Start();
+                };
+                f.FormClosed += (s, e) => autoTimer.Dispose();
+
+                DialogResult dr = this.WindowState == FormWindowState.Minimized ? f.ShowDialog() : f.ShowDialog(this);
+                if (dr == DialogResult.Cancel || dr == DialogResult.None)
+                    return null;
+
+                List<LoadedVmtCamera> chosen;
+                string updatedCsv;
+                if (exportAllChosen || dr == DialogResult.Yes)
+                {
+                    chosen = loaded;
+                    updatedCsv = string.Format("ALL ({0}: {1})", loaded.Count,
+                        string.Join(", ", loaded.Select(c => string.IsNullOrWhiteSpace(c.Coach) ? c.Camera : string.Format("{0} [{1}]", c.Camera, c.Coach))));
+                }
+                else
+                {
+                    chosen = new List<LoadedVmtCamera>();
+                    foreach (ListViewItem it in lv.Items)
+                        if (it.Checked) chosen.Add((LoadedVmtCamera)it.Tag);
+
+                    updatedCsv = chosen.Count >= loaded.Count
+                        ? string.Format("ALL ({0}: {1})", chosen.Count,
+                            string.Join(", ", chosen.Select(c => string.IsNullOrWhiteSpace(c.Coach) ? c.Camera : string.Format("{0} [{1}]", c.Camera, c.Coach))))
+                        : string.Join(", ", chosen.Select(c => c.Camera).Distinct());
+                }
+
+                if (rowIndex >= 0 && rowIndex < _dgvExportQueue.Rows.Count)
+                {
+                    _dgvExportQueue.Rows[rowIndex].Cells["Cameras"].Value = updatedCsv;
+                    SyncExportGridToQueue();
+                    Storage.SaveExportQueue(_exportQueue);
+                }
+
+                try { this.SendToBack(); Application.DoEvents(); } catch { }
+                return chosen.Select(c => c.Index).ToList();
+            }
+        }
+
         private void ShowIpReferencePopup()
         {
             string info =
@@ -1200,6 +1948,207 @@ namespace VbCctvDownloader
                 "BU6 TC    | Same BU: 10.32.3.22   | Diff BU: 10.161.3.22\n" +
                 "BU6 DTC   | Same BU: 10.32.1.22   | Diff BU: 10.161.1.22";
             MessageBox.Show(info, "VB 16-Coach NVR IP Reference", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private static string FormatAllDetectedSummary(IEnumerable<string> detectedCodes)
+        {
+            var list = (detectedCodes ?? Enumerable.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
+            if (list.Count == 0) return "ALL (All Cameras)";
+            return string.Format("ALL ({0} detected: {1})", list.Count, string.Join(", ", list));
+        }
+
+        private string ShowExportCameraPicker(string src, string dst, string currentCsv)
+        {
+            src = (src ?? "").Trim().Trim('"');
+            dst = (dst ?? "").Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(src) || !Directory.Exists(src))
+            {
+                return ShowMultiCameraPicker("Select Cameras to Export (Folder Not Found)", currentCsv);
+            }
+
+            RawFolderAnalysis analysis;
+            var prevCursor = Cursor.Current;
+            Cursor.Current = Cursors.WaitCursor;
+            try
+            {
+                analysis = MediaProcessor.AnalyzeRawFolder(src, dst, null, null);
+            }
+            finally
+            {
+                Cursor.Current = prevCursor;
+            }
+
+            if (analysis.Cameras.Count == 0)
+            {
+                return ShowMultiCameraPicker("Select Cameras to Export (No Raw Files Found)", currentCsv);
+            }
+
+            return ShowDetectedCamerasDialog(analysis, currentCsv, "");
+        }
+
+        private string ShowDetectedCamerasDialog(RawFolderAnalysis analysis, string currentCsv, string note)
+        {
+            var preSelected = new HashSet<string>(CameraCatalog.ParseList(currentCsv), StringComparer.OrdinalIgnoreCase);
+            bool anyPreMatch = analysis.Cameras.Any(c => preSelected.Contains(c.CameraCode));
+            bool selectAllDefault = CameraCatalog.IsAll(currentCsv) || !anyPreMatch;
+
+            string overallRange = "";
+            if (analysis.OverallStart.HasValue)
+            {
+                overallRange = analysis.OverallEnd.HasValue && analysis.OverallEnd.Value != analysis.OverallStart.Value
+                    ? string.Format("  |  {0:dd-MM-yyyy HH:mm} to {1:dd-MM-yyyy HH:mm}", analysis.OverallStart.Value, analysis.OverallEnd.Value)
+                    : string.Format("  |  {0:dd-MM-yyyy HH:mm}", analysis.OverallStart.Value);
+            }
+
+            using (var f = new Form
+            {
+                Text = "Analyze & Pick Cameras from Raw Folder",
+                Size = new Size(680, 470),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                Font = new Font("Segoe UI", 9.5f),
+                BackColor = Color.FromArgb(245, 247, 250)
+            })
+            {
+                var lblFolder = new Label
+                {
+                    Text = "Folder: " + analysis.FolderPath,
+                    Location = new Point(14, 12),
+                    Size = new Size(636, 20),
+                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                    ForeColor = Color.FromArgb(22, 54, 99),
+                    AutoEllipsis = true
+                };
+
+                var lblStats = new Label
+                {
+                    Text = string.Format("Analyzed {0} raw file(s) ({1}) — {2} camera(s) detected{3}",
+                        analysis.Files.Count, RawVideoFile.FormatSize(analysis.TotalBytes), analysis.Cameras.Count, overallRange),
+                    Location = new Point(14, 34),
+                    Size = new Size(636, 20),
+                    Font = new Font("Segoe UI", 9f),
+                    ForeColor = Color.FromArgb(20, 100, 60)
+                };
+
+                var pnlQuick = new FlowLayoutPanel { Location = new Point(12, 58), Size = new Size(640, 34), WrapContents = false };
+                int listTop = string.IsNullOrEmpty(note) ? 96 : 118;
+
+                Label lblNote = null;
+                if (!string.IsNullOrEmpty(note))
+                {
+                    lblNote = new Label
+                    {
+                        Text = note,
+                        Location = new Point(14, 94),
+                        Size = new Size(636, 20),
+                        Font = new Font("Segoe UI", 8.5f, FontStyle.Italic),
+                        ForeColor = Color.DarkOrange
+                    };
+                }
+
+                var lv = new ListView
+                {
+                    Location = new Point(14, listTop),
+                    Size = new Size(636, 378 - listTop),
+                    View = View.Details,
+                    CheckBoxes = true,
+                    FullRowSelect = true,
+                    GridLines = true,
+                    HeaderStyle = ColumnHeaderStyle.Nonclickable,
+                    Font = new Font("Segoe UI", 9.5f),
+                    BackColor = Color.White
+                };
+                lv.Columns.Add("Camera", 100);
+                lv.Columns.Add("Coach", 96);
+                lv.Columns.Add("Channel", 74);
+                lv.Columns.Add("Files", 56, HorizontalAlignment.Right);
+                lv.Columns.Add("Size", 86, HorizontalAlignment.Right);
+                lv.Columns.Add("Time Range", 200);
+
+                foreach (var cam in analysis.Cameras)
+                {
+                    var item = new ListViewItem(cam.CameraCode);
+                    item.SubItems.Add(cam.Coach);
+                    item.SubItems.Add(cam.Channel);
+                    item.SubItems.Add(cam.FileCount.ToString());
+                    item.SubItems.Add(cam.SizeDisplay);
+                    item.SubItems.Add(cam.TimeRangeDisplay);
+                    item.Tag = cam.CameraCode;
+                    item.Checked = selectAllDefault || preSelected.Contains(cam.CameraCode);
+                    lv.Items.Add(item);
+                }
+
+                var lblSelectedCount = new Label
+                {
+                    Location = new Point(14, 392),
+                    Size = new Size(420, 22),
+                    Font = new Font("Segoe UI", 9f),
+                    ForeColor = Color.FromArgb(55, 65, 81)
+                };
+                var btnOk = new Button { Text = "Apply", Location = new Point(474, 386), Size = new Size(86, 32), DialogResult = DialogResult.OK, BackColor = Color.FromArgb(24, 90, 175), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+                var btnCancel = new Button { Text = "Cancel", Location = new Point(566, 386), Size = new Size(84, 32), DialogResult = DialogResult.Cancel };
+
+                Action updateCount = () =>
+                {
+                    int checkedCount = 0;
+                    foreach (ListViewItem it in lv.Items) if (it.Checked) checkedCount++;
+                    lblSelectedCount.Text = string.Format("Selected: {0} of {1} detected camera(s)", checkedCount, lv.Items.Count);
+                    btnOk.Enabled = checkedCount > 0;
+                };
+                lv.ItemChecked += (s, e) => updateCount();
+                updateCount();
+
+                Func<string, Func<string, bool>, Button> mkBtn = (text, pred) =>
+                {
+                    var b = new Button { Text = text, AutoSize = true, Padding = new Padding(6, 2, 6, 2), Margin = new Padding(2), Font = new Font("Segoe UI", 8.5f) };
+                    b.Click += (s, e) =>
+                    {
+                        foreach (ListViewItem it in lv.Items)
+                            it.Checked = pred(it.Tag.ToString());
+                    };
+                    return b;
+                };
+
+                pnlQuick.Controls.Add(mkBtn("All (" + analysis.Cameras.Count + ")", c => true));
+                var prefixes = new[]
+                {
+                    new { Label = "DWC", Pred = (Func<string, bool>)(c => c.StartsWith("DWC", StringComparison.OrdinalIgnoreCase)) },
+                    new { Label = "GWC", Pred = (Func<string, bool>)(c => c.StartsWith("GWC", StringComparison.OrdinalIgnoreCase)) },
+                    new { Label = "PAC", Pred = (Func<string, bool>)(c => c.StartsWith("PAC", StringComparison.OrdinalIgnoreCase)) },
+                    new { Label = "CC", Pred = (Func<string, bool>)(c => c.StartsWith("CC", StringComparison.OrdinalIgnoreCase)) },
+                    new { Label = "Cab", Pred = (Func<string, bool>)(c => c.IndexOf("FCAM", StringComparison.OrdinalIgnoreCase) >= 0) }
+                };
+                foreach (var p in prefixes)
+                {
+                    if (analysis.Cameras.Any(c => p.Pred(c.CameraCode)))
+                        pnlQuick.Controls.Add(mkBtn(p.Label, p.Pred));
+                }
+                pnlQuick.Controls.Add(mkBtn("Clear", c => false));
+
+                f.Controls.AddRange(new Control[] { lblFolder, lblStats, pnlQuick, lv, lblSelectedCount, btnOk, btnCancel });
+                if (lblNote != null) f.Controls.Add(lblNote);
+                f.AcceptButton = btnOk;
+                f.CancelButton = btnCancel;
+
+                if (f.ShowDialog(this) != DialogResult.OK) return null;
+
+                var chosen = new List<string>();
+                foreach (ListViewItem it in lv.Items)
+                    if (it.Checked) chosen.Add(it.Tag.ToString());
+
+                if (chosen.Count == 0)
+                {
+                    MessageBox.Show("Select at least one camera (or click Cancel).", "Cameras", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return null;
+                }
+
+                if (chosen.Count >= analysis.Cameras.Count)
+                    return FormatAllDetectedSummary(chosen);
+
+                return string.Join(", ", chosen);
+            }
         }
 
         private string ShowMultiCameraPicker(string title, string currentCsv)
@@ -1306,15 +2255,25 @@ namespace VbCctvDownloader
         {
             SyncGridToQueue();
             Storage.SaveQueue(_queue);
+            SyncExportGridToQueue();
+            Storage.SaveExportQueue(_exportQueue);
             _settings.VmtExePath = _txtVmtPath.Text.Trim();
             _settings.OutputRootFolder = _txtRawDir.Text.Trim();
-            _settings.Mp4ExportFolder = _txtConvertDest.Text.Trim();
-            _settings.RawSourceFolder = _txtScanSource.Text.Trim();
+            var activeExport = _exportQueue.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r.RawFolder));
+            if (activeExport != null)
+            {
+                _settings.RawSourceFolder = activeExport.RawFolder;
+                if (!string.IsNullOrWhiteSpace(activeExport.ExportFolder))
+                    _settings.Mp4ExportFolder = activeExport.ExportFolder;
+                if (!string.IsNullOrWhiteSpace(activeExport.CamerasCsv))
+                    _settings.SelectedCamera = activeExport.CamerasCsv;
+            }
             _settings.Username = _txtUsername.Text.Trim();
             _settings.RememberCredentials = _chkRememberPass.Checked;
             _settings.Password = _chkRememberPass.Checked ? _txtPassword.Text : "";
             _settings.GuidedFallbackOnUnmatchedUi = _chkGuidedFallback.Checked;
-            _settings.SelectedCamera = _expCamerasSelection;
+            if (_cmbVmtVersion != null && _cmbVmtVersion.SelectedItem != null)
+                _settings.VmtVersionMode = _cmbVmtVersion.SelectedItem.ToString();
             Storage.SaveJson(Storage.SettingsPath, _settings);
         }
 
@@ -1330,24 +2289,53 @@ namespace VbCctvDownloader
             }
         }
 
+        private void SetProgressSafe(ProgressBar pb, int value)
+        {
+            if (pb == null || pb.IsDisposed) return;
+            if (InvokeRequired) { BeginInvoke(new Action(() => SetProgressSafe(pb, value))); return; }
+            int clamped = Math.Max(pb.Minimum, Math.Min(pb.Maximum, value));
+            if (pb.Value != clamped) pb.Value = clamped;
+        }
+
+        private static void AppendTerminalLine(RichTextBox rtb, string ts, string msg)
+        {
+            if (rtb == null || rtb.IsDisposed) return;
+            Color msgColor = Color.FromArgb(220, 232, 245);
+            string upper = (msg ?? "").ToUpperInvariant();
+            if (upper.Contains("[FAIL]") || upper.Contains("FATAL") || upper.Contains("ERROR"))
+                msgColor = Color.FromArgb(248, 113, 113);
+            else if (upper.Contains("[WARN]") || upper.Contains("RETRY") || upper.Contains("SKIP") || upper.Contains("CANCEL") || upper.Contains("STOP"))
+                msgColor = Color.FromArgb(252, 211, 77);
+            else if (upper.Contains("[PASS]") || upper.Contains("COMPLETED") || upper.Contains("VERIFIED") || upper.Contains("SUCCEEDED") || upper.Contains("VIDEO LOADED") || upper.Contains("EXPORT COMPLETE"))
+                msgColor = Color.FromArgb(110, 231, 183);
+
+            rtb.SelectionStart = rtb.TextLength;
+            rtb.SelectionLength = 0;
+            rtb.SelectionColor = Color.FromArgb(130, 148, 172);
+            rtb.AppendText(ts);
+            rtb.SelectionColor = msgColor;
+            rtb.AppendText(msg + Environment.NewLine);
+            rtb.SelectionColor = rtb.ForeColor;
+            rtb.SelectionStart = rtb.TextLength;
+            rtb.ScrollToCaret();
+        }
+
         private void Log(string msg)
         {
             Storage.AppendLog(msg);
-            if (_rtbLog == null || _rtbLog.IsDisposed) return;
             if (InvokeRequired) { BeginInvoke(new Action(() => Log(msg))); return; }
-            _rtbLog.AppendText(string.Format("[{0:HH:mm:ss}] {1}{2}", DateTime.Now, msg, Environment.NewLine));
-            _rtbLog.SelectionStart = _rtbLog.TextLength;
-            _rtbLog.ScrollToCaret();
+            string ts = string.Format("[{0:HH:mm:ss}] ", DateTime.Now);
+            AppendTerminalLine(_rtbLog, ts, msg);
+            AppendTerminalLine(_rtbExportLog, ts, msg);
         }
 
         private void TestLog(string msg)
         {
             Storage.AppendLog("[TEST] " + msg);
-            if (_rtbTestLog == null || _rtbTestLog.IsDisposed) return;
             if (InvokeRequired) { BeginInvoke(new Action(() => TestLog(msg))); return; }
-            _rtbTestLog.AppendText(string.Format("[{0:HH:mm:ss}] {1}{2}", DateTime.Now, msg, Environment.NewLine));
-            _rtbTestLog.SelectionStart = _rtbTestLog.TextLength;
-            _rtbTestLog.ScrollToCaret();
+            string ts = string.Format("[{0:HH:mm:ss}] ", DateTime.Now);
+            AppendTerminalLine(_rtbTestLog, ts, msg);
+            AppendTerminalLine(_rtbLog, ts, "[TEST] " + msg);
         }
 
         private static void BrowseFolder(TextBox target)
